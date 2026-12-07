@@ -149,6 +149,10 @@ pub(crate) fn evaluate(
 }
 
 /// 下載遠端檔案覆蓋本機，回傳新的同步記錄；遠端缺此檔時回 `None`。
+///
+/// 覆寫前先把本機上一份內容保留為 `.bak`（見 [`crate::io::backup_private`]）：
+/// 遠端內容通過的只是結構檢查，是否能以目前口令解開要等下一次解鎖才知道；
+/// 備份讓「下載到解不開的檔案」仍有本機恢復途徑。解鎖成功後由存儲清理。
 pub(crate) fn pull(
     webdav: &WebDav,
     file: SyncFile,
@@ -158,6 +162,7 @@ pub(crate) fn pull(
         return Ok(None);
     };
     ensure_container(file, &bytes)?;
+    io::backup_private(local_path)?;
     io::write_private_atomic(local_path, &bytes)?;
     Ok(Some(FileRecord {
         version: remote_version(&meta).map(str::to_owned),
@@ -204,11 +209,15 @@ pub(crate) fn push(
 /// 用於登入畫面的「從堅果雲導入」——此時尚無加密口令，無法讀寫 `sync.vault`，
 /// 因此只回傳記錄，待解鎖後再存回。遠端缺少個別檔案時略過；一個都沒有時回錯。
 ///
-/// **先全部下載並驗證 → 再把所有暫存檔寫好 → 最後才逐一覆蓋**：下載失敗、不是
-/// 本程式的容器，或寫暫存檔時的失敗（磁碟已滿、權限等）都發生在覆蓋之前，本機
-/// 檔案完全不動；剩下的 [`crate::io::StagedWrite::commit`] 只做同目錄 `rename`，是唯一可能
-/// 留下部分更新的窄窗。若邊下載邊寫入，中途失敗會留下「一半新一半舊」的本機檔，
-/// 而導入又不儲存記錄，之後的同步會以錯誤的基準比對。
+/// **先全部下載並驗證 → 再把所有暫存檔寫好 → 為既有目標保留備份 → 最後才逐一
+/// 覆蓋**：下載失敗、不是本程式的容器，或寫暫存檔／備份時的失敗（磁碟已滿、
+/// 權限等）都發生在覆蓋之前，本機檔案完全不動；剩下的
+/// [`crate::io::StagedWrite::commit`] 只做同目錄 `rename`，是唯一可能留下部分更新
+/// 的窄窗。若邊下載邊寫入，中途失敗會留下「一半新一半舊」的本機檔，而導入又不
+/// 儲存記錄，之後的同步會以錯誤的基準比對。
+///
+/// 備份與 [`pull`] 相同：云端內容只通過結構檢查，真正能否以目前口令解開要等
+/// 解鎖；`.bak` 在解鎖成功後由憑證／任務存儲清理。
 pub(crate) fn import(
     webdav: &WebDav,
     targets: &[(SyncFile, PathBuf)],
@@ -230,6 +239,10 @@ pub(crate) fn import(
         .iter()
         .map(|(_, path, bytes, _)| io::stage_private(path, bytes))
         .collect::<AppResult<Vec<_>>>()?;
+    // 暫存全部成功後才建立備份；任何一個備份失敗都放棄整批，目標仍未動。
+    for (_, path, _, _) in &fetched {
+        io::backup_private(path)?;
+    }
     let mut records = Vec::new();
     for ((file, _, bytes, meta), staged) in fetched.iter().zip(staged) {
         staged.commit()?;

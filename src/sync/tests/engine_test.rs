@@ -98,10 +98,12 @@ fn local_changed_compares_against_the_recorded_hash() {
 }
 
 #[test]
-fn import_writes_files_and_returns_records() {
+fn import_writes_files_keeps_backups_and_returns_records() {
     let dir = tempdir().unwrap();
     let credentials = dir.path().join("credentials.vault");
     let tasks = dir.path().join("tasks.vault");
+    std::fs::write(&credentials, b"old-cred").unwrap();
+    std::fs::write(&tasks, b"old-tasks").unwrap();
     let cred_bytes = container(b"cred-bytes");
     let task_bytes = container(b"task-bytes");
     let (_client, dav) = dav(vec![
@@ -115,9 +117,44 @@ fn import_writes_files_and_returns_records() {
     let records = import(&dav, &targets).expect("导入应成功");
     assert_eq!(std::fs::read(&credentials).unwrap(), cred_bytes);
     assert_eq!(std::fs::read(&tasks).unwrap(), task_bytes);
+    assert_eq!(
+        std::fs::read(crate::io::backup_path(&credentials)).unwrap(),
+        b"old-cred"
+    );
+    assert_eq!(
+        std::fs::read(crate::io::backup_path(&tasks)).unwrap(),
+        b"old-tasks"
+    );
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].0, SyncFile::Credentials);
     assert_eq!(records[0].1.version.as_deref(), Some("c1"));
+}
+
+/// 任何一個備份失敗都要在覆寫前中止整批，不能留下半套結果。
+#[test]
+fn import_leaves_every_target_untouched_when_a_backup_fails() {
+    let dir = tempdir().unwrap();
+    let credentials = dir.path().join("credentials.vault");
+    let tasks = dir.path().join("tasks.vault");
+    std::fs::write(&credentials, b"old-cred").unwrap();
+    std::fs::write(&tasks, b"old-tasks").unwrap();
+    std::fs::create_dir(crate::io::backup_path(&tasks)).unwrap();
+
+    let (_client, dav) = dav(vec![
+        response(200, &[("ETag", "c1")], &container(b"remote-cred")),
+        response(200, &[("ETag", "t1")], &container(b"remote-task")),
+    ]);
+    let targets: Vec<(SyncFile, PathBuf)> = vec![
+        (SyncFile::Credentials, credentials.clone()),
+        (SyncFile::Tasks, tasks.clone()),
+    ];
+    assert!(import(&dav, &targets).is_err(), "备份失败应使导入失败");
+    assert_eq!(
+        std::fs::read(&credentials).unwrap(),
+        b"old-cred",
+        "第一个目标不得在第二个目标备份失败前被覆盖"
+    );
+    assert_eq!(std::fs::read(&tasks).unwrap(), b"old-tasks");
 }
 
 #[test]
@@ -132,17 +169,40 @@ fn import_errors_when_the_remote_is_empty() {
 }
 
 #[test]
-fn pull_writes_the_remote_content() {
+fn pull_writes_the_remote_content_and_keeps_a_backup() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("credentials.vault");
+    std::fs::write(&path, b"local-old").unwrap();
     let bytes = container(b"remote");
     let (_client, dav) = dav(vec![response(200, &[("ETag", "v9")], &bytes)]);
     let record = pull(&dav, SyncFile::Credentials, &path)
         .expect("下载应成功")
         .expect("应有内容");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(
+        std::fs::read(crate::io::backup_path(&path)).unwrap(),
+        b"local-old",
+        "覆写前应保留上一份本机内容"
+    );
     assert_eq!(record.version.as_deref(), Some("v9"));
     assert_eq!(record.hash.as_deref(), Some(fingerprint(&bytes).as_str()));
+}
+
+/// 備份建立失敗時不得覆寫：否則使用者仍可能失去唯一一份可用的本機檔案。
+#[test]
+fn pull_refuses_to_overwrite_when_the_backup_cannot_be_created() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("credentials.vault");
+    std::fs::write(&path, b"local-old").unwrap();
+    std::fs::create_dir(crate::io::backup_path(&path)).unwrap();
+    let bytes = container(b"remote");
+    let (_client, dav) = dav(vec![response(200, &[("ETag", "v9")], &bytes)]);
+    assert!(pull(&dav, SyncFile::Credentials, &path).is_err());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"local-old",
+        "备份失败时本机文件必须保持原状"
+    );
 }
 
 /// 雲端回的不是本程式的容器（指到錯的目錄、供應商錯誤頁…）：不得覆寫本機檔案。

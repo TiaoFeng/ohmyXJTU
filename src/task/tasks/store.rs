@@ -101,6 +101,9 @@ impl TaskStore {
                     self.unavailable = Some(message.clone());
                     return Ok(Some(message));
                 }
+                // 成功解開代表目前任務檔可用：同步覆寫前保留的 `.bak` 已無必要。
+                // 清理失敗不影響解鎖；解鎖失敗時在上面提前返回，備份會留著。
+                let _ = io::remove_backup(&self.path);
             }
             Err(AppError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.provision(passphrase)?;

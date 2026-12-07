@@ -9,7 +9,7 @@ use crate::tui::app::SyncImportState;
 /// 確認步驟中的提示列只列出當下可用的按鍵：那時無法編輯欄位或測試連線。
 pub fn draw(frame: &mut Frame, state: &SyncImportState) {
     let hint = if state.confirming {
-        "enter 确认导入（将覆写本机文件）· esc 返回修改"
+        "enter 确认导入（覆写前保留备份）· esc 返回修改"
     } else {
         "tab 切换字段 · ^t 测试连接 · enter/^s 导入（需确认）· esc 返回（仅支持 https）"
     };

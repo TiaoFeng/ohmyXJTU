@@ -739,7 +739,7 @@ fn sync_import_tests_and_imports_with_the_entered_settings() {
     assert!(rx.try_recv().is_err(), "处理中不应重复送出");
 }
 
-/// 導入會覆寫本機檔案且不留備份：第一次 `enter` 只跳到確認，不送出任務。
+/// 導入會覆寫本機檔案：第一次 `enter` 只跳到確認，不送出任務。
 #[test]
 fn sync_import_asks_for_confirmation_before_overwriting() {
     let (jobs, rx) = channel();
@@ -759,7 +759,7 @@ fn sync_import_asks_for_confirmation_before_overwriting() {
     assert!(state.confirming, "应进入确认步骤");
     let (message, tone) = state.message.clone().expect("应显示确认提示");
     assert!(message.contains("覆写"), "应说明会覆写本机文件：{message}");
-    assert!(message.contains("不保留备份"), "{message}");
+    assert!(message.contains("保留上一份加密备份"), "{message}");
     assert_eq!(tone, Tone::Warning, "确认提示应为警告色");
 
     // 確認期間不得編輯欄位（設定已驗證過，內容不該再變）。

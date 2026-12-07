@@ -98,9 +98,15 @@ impl Vault {
     ///
     /// 檔案結構損毀時任何口令都無法解鎖；錯誤訊息附上檔案路徑與刪除
     /// 重建的指引（不含檔案內容），讓使用者有恢復途徑。
+    ///
+    /// 成功解開後刪除同步覆寫前保留的 `.bak`：目前檔案已證明可用，備份不再
+    /// 需要；解鎖失敗則保留，使用者可手動還原。清理失敗不影響解鎖。
     pub fn load(&self, passphrase: &str) -> AppResult<Credentials> {
         let bytes = io::read_private(&self.path)?;
-        decrypt(passphrase, &bytes).map_err(|err| self.describe_file_error(err))
+        let credentials =
+            decrypt(passphrase, &bytes).map_err(|err| self.describe_file_error(err))?;
+        let _ = io::remove_backup(&self.path);
+        Ok(credentials)
     }
 
     /// 為結構損毀錯誤補上路徑與重建指引；其餘錯誤（如口令錯誤）原樣回傳。

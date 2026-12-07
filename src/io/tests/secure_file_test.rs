@@ -41,6 +41,44 @@ fn stage_private_leaves_the_target_until_commit() {
     assert_eq!(std::fs::read(&target).expect("读取"), b"new");
 }
 
+/// 同步覆寫前的備份保留舊內容，且不覆蓋已存在的備份。
+#[test]
+fn backup_private_keeps_the_previous_content_once() {
+    let root = tempfile::tempdir().expect("临时目录");
+    let target = root.path().join("credentials.vault");
+    std::fs::write(&target, b"old").expect("前置内容");
+
+    let backup = backup_private(&target)
+        .expect("备份应成功")
+        .expect("应建立备份");
+    assert_eq!(backup, backup_path(&target));
+    assert_eq!(std::fs::read(&backup).expect("读取"), b"old");
+
+    // 連續覆寫時保留最早的一份，避免後來的失敗內容蓋掉可用的舊副本。
+    std::fs::write(&target, b"newer").expect("更新目标");
+    let kept = backup_private(&target).expect("已有备份应直接成功");
+    assert_eq!(kept, Some(backup.clone()));
+    assert_eq!(std::fs::read(&backup).expect("读取"), b"old");
+    remove_backup(&target).expect("清理备份");
+    assert!(!backup.exists());
+}
+
+/// 目標不存在時不建立備份；`.bak` 被佔用而無法建立時必須回錯。
+#[test]
+fn backup_private_handles_missing_targets_and_reports_failures() {
+    let root = tempfile::tempdir().expect("临时目录");
+    let target = root.path().join("tasks.vault");
+    assert_eq!(backup_private(&target).expect("目标不存在应成功"), None);
+
+    std::fs::write(&target, b"old").expect("前置内容");
+    std::fs::create_dir(backup_path(&target)).expect("占用备份路径");
+    assert!(
+        backup_private(&target).is_err(),
+        "备份路径不可写时必须报错，调用端才能放弃覆写"
+    );
+    assert_eq!(std::fs::read(&target).expect("读取"), b"old");
+}
+
 /// 丟棄暫存檔（不 commit）時目標維持原狀。
 #[test]
 fn dropping_a_staged_write_keeps_the_target() {

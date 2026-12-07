@@ -39,6 +39,21 @@ fn wrong_passphrase_is_reported() {
     assert!(matches!(err, AppError::WrongPassphrase), "实际错误：{err}");
 }
 
+/// 同步覆写前的备份只在目前文件成功解开后才清理；解不开时必须留着供恢复。
+#[test]
+fn successful_load_removes_the_sync_backup_but_failure_keeps_it() {
+    let (_dir, vault) = vault_in_temp();
+    vault.store(PASSPHRASE, &credentials()).unwrap();
+    let backup = crate::io::backup_path(vault.path());
+    fs::write(&backup, b"old-container").unwrap();
+
+    vault.load("wrong passphrase").unwrap_err();
+    assert!(backup.exists(), "口令错误时不得删除备份");
+
+    vault.load(PASSPHRASE).expect("读取凭证");
+    assert!(!backup.exists(), "成功解开后应清理同步备份");
+}
+
 #[test]
 fn ciphertext_differs_between_writes() {
     let (_dir, vault) = vault_in_temp();

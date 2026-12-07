@@ -134,6 +134,26 @@ fn unreadable_file_is_left_untouched_and_marks_the_store_unavailable() {
     );
 }
 
+/// 同步覆写前的备份只在目前任务档成功解开后才清理；解不开时必须留着。
+#[test]
+fn successful_init_removes_the_sync_backup_but_failure_keeps_it() {
+    let dir = tempdir().unwrap();
+    let mut store = new_store(&dir);
+    store.init(PASSPHRASE).unwrap();
+    store.add(task("旧任务")).unwrap();
+    let path = dir.path().join("tasks.vault");
+    let backup = crate::io::backup_path(&path);
+    fs::write(&backup, b"old-container").unwrap();
+
+    let mut wrong = new_store(&dir);
+    wrong.init("another passphrase").unwrap().expect("应有提示");
+    assert!(backup.exists(), "口令错误时不得删除备份");
+
+    let mut reloaded = new_store(&dir);
+    reloaded.init(PASSPHRASE).unwrap();
+    assert!(!backup.exists(), "成功解开后应清理同步备份");
+}
+
 #[test]
 fn a_file_from_another_passphrase_is_left_untouched() {
     let dir = tempdir().unwrap();

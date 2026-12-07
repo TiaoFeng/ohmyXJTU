@@ -51,6 +51,48 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
     stage_private(path, bytes)?.commit()
 }
 
+/// 同步覆寫前保留的備份路徑：在完整檔名後附加 `.bak`。
+///
+/// 例如 `credentials.vault` → `credentials.vault.bak`。備份不會被同步：
+/// 遠端檔名固定，`backup_path` 只用於本機。
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+/// 在覆寫 `path` 前保留上一份內容為 `path.bak`。
+///
+/// 已有備份時不再改寫：連續多次下載都拿到解不開的內容時，最早（通常仍
+/// 可用）的版本不會被後來失敗的內容蓋掉。目標不存在時不建立備份。
+///
+/// 備份寫入失敗（磁碟已滿、權限不足、`.bak` 被目錄佔用等）時回錯，呼叫端
+/// 必須放棄本次覆寫——保留原檔比完成同步更重要。回傳實際的備份路徑。
+pub fn backup_private(path: &Path) -> AppResult<Option<PathBuf>> {
+    let backup = backup_path(path);
+    if backup.is_file() {
+        return Ok(Some(backup));
+    }
+    let bytes = match read_private(path) {
+        Ok(bytes) => bytes,
+        Err(AppError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    write_private_atomic(&backup, &bytes)?;
+    Ok(Some(backup))
+}
+
+/// 刪除 [`backup_private`] 建立的備份；備份不存在時視為成功。
+///
+/// 供解鎖成功後清理：目前檔案已證明能解開，不再需要上一份備份。
+pub fn remove_backup(path: &Path) -> AppResult<()> {
+    match fs::remove_file(backup_path(path)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AppError::Io(err)),
+    }
+}
+
 /// 階段一：把內容寫入目標同目錄的暫存檔並 `fsync`，但**不**覆蓋目標。
 ///
 /// 供「多個檔案要一起更新」的呼叫端使用：先把所有目標 stage 成功，再逐一

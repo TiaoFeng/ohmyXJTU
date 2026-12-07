@@ -606,8 +606,9 @@ fn handle_sync_import(app: &mut App, key: KeyEvent, jobs: &Sender<Job>) {
         return;
     }
 
-    // 確認步驟：導入會覆寫本機檔案且不保留備份，因此第一次 `enter` 只跳到這裡，
-    // 再按一次才真的下載。確認期間不做輸入編輯（設定已驗證過，內容不會改變）。
+    // 確認步驟：導入會覆寫本機檔案，因此第一次 `enter` 只跳到這裡，再按一次才
+    // 真的下載。覆寫前會保留上一份加密備份，解鎖成功後才刪除。確認期間不做
+    // 輸入編輯（設定已驗證過，內容不會改變）。
     if confirming {
         if (control && key.code == KeyCode::Char('s'))
             || matches!(key.code, KeyCode::Enter | KeyCode::Char('\n'))
@@ -658,8 +659,9 @@ fn handle_sync_import(app: &mut App, key: KeyEvent, jobs: &Sender<Job>) {
 
 /// 進入導入確認步驟：先驗證設定，通過才顯示覆寫警告（失敗就地顯示錯誤）。
 ///
-/// 送出任務延後到使用者再按一次 `enter`——雲端內容會覆寫本機檔案且不保留備份，
-/// 而誤導入會讓本機仍可用的憑證（甚至唯一一份密碼）消失。
+/// 送出任務延後到使用者再按一次 `enter`——雲端內容會覆寫本機檔案；覆寫前雖會
+/// 保留上一份加密備份，但誤導入仍可能讓本機的憑證（甚至唯一一份密碼）被換掉，
+/// 因此需要明確確認。
 fn confirm_sync_import(app: &mut App, from_setup: bool) {
     let Screen::SyncImport(state) = &mut app.screen else {
         return;
@@ -680,9 +682,9 @@ fn import_confirm_text(from_setup: bool) -> String {
     let action = if from_setup {
         "将从坚果云写入本机凭证与任务文件"
     } else {
-        "将用云端内容覆写本机的凭证与任务文件"
+        "将用云端内容覆写本机的凭证与任务文件（覆写前会保留上一份加密备份，解锁成功后自动删除）"
     };
-    format!("{action}（不保留备份），完成后需重新输入加密口令解锁。按 enter 确认 · esc 返回")
+    format!("{action}，完成后需重新输入加密口令解锁。按 enter 确认 · esc 返回")
 }
 
 /// 由導入表單組出設定並送出測試或導入任務；驗證失敗就地顯示。

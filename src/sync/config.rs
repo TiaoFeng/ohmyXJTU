@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::credentials::envelope::{self, Sealed};
 use crate::error::{AppError, AppResult};
@@ -388,8 +388,13 @@ impl SyncStore {
     }
 
     /// 序列化目前內容。
-    fn serialize(&self) -> AppResult<Vec<u8>> {
+    ///
+    /// 內容含堅果雲應用密碼；回傳的明文緩衝以 [`Zeroizing`] 包裝，離開作用域
+    /// 時零化，與 [`crate::credentials::vault`] 的序列化處理一致。`SyncConfig`
+    /// 的 `Drop` 只涵蓋欄位本身，蓋不到這份暫存副本。
+    fn serialize(&self) -> AppResult<Zeroizing<Vec<u8>>> {
         serde_json::to_vec(&self.content)
+            .map(Zeroizing::new)
             .map_err(|err| AppError::Crypto(format!("同步配置序列化失败：{err}")))
     }
 

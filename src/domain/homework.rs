@@ -130,8 +130,6 @@ pub enum MakeUpStatus {
     Open,
     /// 補交窗口已關閉。
     Closed,
-    /// 無法確認。
-    Unknown,
 }
 
 /// 提交與評分的補充事實（由站點層組裝）。

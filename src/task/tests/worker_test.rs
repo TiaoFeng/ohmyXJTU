@@ -5598,6 +5598,49 @@ fn homework_reports_requests_and_elapsed() {
     );
 }
 
+/// 截止時間以活動詳情為準：列表已逾期、詳情延期中時不得標逾期。
+#[test]
+fn homework_prefers_detail_deadline_over_activity_list() {
+    let site = Arc::new(FakeHomeworkSite {
+        seen: Arc::new(Mutex::new(Vec::new())),
+        courses: serde_json::json!({ "courses": [
+            { "id": "1", "name": "编译原理", "semester": { "code": "2026-1" } },
+        ]}),
+        activities: vec![(
+            "1",
+            serde_json::json!({ "activities": [
+                { "id": "11", "type": "homework", "title": "延期作业",
+                  "end_time": "2026-10-01 23:59:59" },
+            ]}),
+        )],
+        details: vec![(
+            "11",
+            serde_json::json!({ "id": "11", "type": "homework", "title": "延期作业",
+                "end_time": "2099-01-01 00:00:00", "submit_by_group": false }),
+        )],
+        expire_first_submission: false,
+        submissions: AtomicUsize::new(0),
+        attendance_term: None,
+    });
+    let system = Arc::clone(&site);
+    let mut harness = harness(move |request| system.handle(request));
+    harness.login_lms_only();
+    harness.worker.config.homework_term = Some("2026-2027-1".to_owned());
+
+    harness
+        .dispatch(Job::LoadHomework { force: false })
+        .expect("加载");
+
+    let updates = homework_updates(&mut harness);
+    let last = updates.last().expect("最终更新");
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(
+        last.items[0].state,
+        HomeworkState::Pending,
+        "詳情延期中，不得依列表的舊截止時間標逾期"
+    );
+}
+
 #[test]
 fn homework_continues_after_single_course_activity_failure() {
     let site = Arc::new(FakeHomeworkSite {

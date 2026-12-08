@@ -474,6 +474,9 @@ pub struct LmsSubmission {
     #[serde(default, deserialize_with = "lenient_bool")]
     pub submit_by_instructor: Option<bool>,
     /// 學生端是否已標記提交（樣本中教師記錄為 `false`）。
+    ///
+    /// 供診斷／後備判據，目前不參與判定（學生提交的判據是
+    /// [`Self::is_student_submission`] 的 `submit_by_instructor`）。
     #[serde(default, deserialize_with = "lenient_bool")]
     pub marked_submitted: Option<bool>,
     /// 批註。
@@ -570,6 +573,9 @@ impl LmsSubmissionList {
     }
 
     /// 最新的學生有效提交（依提交時間；沒有時間者視為最舊）。
+    ///
+    /// 時間以原始字串比較：假設伺服器同一欄位的格式統一（樣本皆為 ISO 8601
+    /// `Z`）。混用時區偏移時字典序不等於時間序，屆時再引入解析。
     pub fn latest_student(&self) -> Option<&LmsSubmission> {
         self.list
             .iter()
@@ -578,6 +584,8 @@ impl LmsSubmissionList {
     }
 
     /// 最新一筆可讀的分數（取最新而非最大值：重新評分時舊的高分不該蓋過新分）。
+    ///
+    /// 時間比較的限制同 [`Self::latest_student`]。
     pub fn latest_score(&self) -> Option<f64> {
         self.list
             .iter()
@@ -614,7 +622,7 @@ impl LmsSubmissionList {
 /// 活動詳情的 `need_make_up`（樣本中它在補交已關閉時仍為 `true`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct LmsMakeUpRecord {
-    /// 是否已（補）提交。
+    /// 是否已（補）提交（供診斷／後備，不參與判定）。
     #[serde(default, deserialize_with = "lenient_bool")]
     pub has_submitted: Option<bool>,
     /// 補交窗口是否已關閉。
@@ -623,7 +631,7 @@ pub struct LmsMakeUpRecord {
     /// 補交截止時間。
     #[serde(default, deserialize_with = "optional_string_lenient")]
     pub closed_time: Option<String>,
-    /// 最後更新時間。
+    /// 最後更新時間（供診斷，不參與判定）。
     #[serde(default, deserialize_with = "optional_string_lenient")]
     pub last_updated_time: Option<String>,
 }

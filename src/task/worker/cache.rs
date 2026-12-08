@@ -56,7 +56,8 @@ pub(super) struct LmsCache {
     courses: Option<(Vec<LmsCourse>, usize, Instant)>,
     activities: HashMap<String, (Vec<LmsActivity>, usize, Instant)>,
     details: HashMap<String, (LmsActivity, Instant)>,
-    /// 提交摘要與「是否已查過補交窗口」：後者避免重用不完整的結果。
+    /// 提交摘要與「是否已嘗試查過補交窗口」（不論成功或失敗）：後者避免重用
+    /// 不完整的結果。
     summaries: HashMap<String, (SubmissionSummary, bool, Instant)>,
 }
 
@@ -128,29 +129,30 @@ impl LmsCache {
         if force {
             return None;
         }
-        let (summary, checked_make_up, at) = self.summaries.get(activity_id)?;
+        let (summary, attempted_make_up, at) = self.summaries.get(activity_id)?;
         if at.elapsed() >= LMS_CACHE_TTL {
             return None;
         }
-        // 只有「真的需要補交資訊」的摘要才要求它已查過：已有提交或分數時，
+        // 只有「真的需要補交資訊」的摘要才要求它已嘗試查詢：已有提交或分數時，
         // 補交窗口不影響判定，不該因此重查。
         let needs_check = needs_make_up && summary.count == Some(0) && summary.score.is_none();
-        if needs_check && !checked_make_up {
+        if needs_check && !attempted_make_up {
             return None;
         }
         Some(summary.clone())
     }
 
-    /// 寫入提交摘要快取；`checked_make_up` 表示這次是否查過補交窗口。
+    /// 寫入提交摘要快取；`attempted_make_up` 表示這次是否嘗試查過補交窗口
+    /// （查詢失敗也算，避免每次載入都重打同一個失敗的端點）。
     fn store_summary(
         &mut self,
         activity_id: &str,
         summary: &SubmissionSummary,
-        checked_make_up: bool,
+        attempted_make_up: bool,
     ) {
         self.summaries.insert(
             activity_id.to_owned(),
-            (summary.clone(), checked_make_up, Instant::now()),
+            (summary.clone(), attempted_make_up, Instant::now()),
         );
     }
 }
@@ -312,10 +314,12 @@ impl Worker {
         let summary = self.fetch_submission_summary(detail, check_make_up);
         self.timing.record(Phase::Submission, started, 1);
         let summary = summary?;
-        // 與 `submission_summary_for` 內的查詢條件一致：只有真的查了才算完整。
-        let checked_make_up = check_make_up && summary.count == Some(0) && summary.score.is_none();
+        // 與 `submission_summary_for` 內的查詢條件一致：已嘗試查詢（不論成敗）
+        // 就視為完整，查詢失敗時不重打同一個端點。
+        let attempted_make_up =
+            check_make_up && summary.count == Some(0) && summary.score.is_none();
         self.cache
-            .store_summary(activity_id, &summary, checked_make_up);
+            .store_summary(activity_id, &summary, attempted_make_up);
         Ok(summary)
     }
 

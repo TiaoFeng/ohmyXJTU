@@ -843,6 +843,22 @@ fn reads_scores_and_distinguishes_student_submissions() {
     assert_eq!(list.list[1].display_score().as_deref(), Some("88.5"));
 }
 
+/// 分數取最新一筆，而不是最高分：重新評分時舊分不該蓋過新分。
+#[test]
+fn latest_score_prefers_the_newest_record_over_the_highest() {
+    let value = json!({
+        "list": [
+            {"id": 1, "submitted_at": "2026-12-01T10:00:00Z",
+             "is_latest_version": true, "final_score": 95},
+            {"id": 2, "submitted_at": "2026-12-08T10:00:00Z",
+             "is_latest_version": true, "final_score": 80}
+        ]
+    });
+    let list: LmsSubmissionList =
+        crate::sites::deserialize_value(value, "查询作业提交记录").expect("应可解析");
+    assert_eq!(list.latest_score(), Some(80.0));
+}
+
 /// 補交記錄的欄位寬容解析；空物件代表沒有補交安排。
 #[test]
 fn parses_make_up_records() {

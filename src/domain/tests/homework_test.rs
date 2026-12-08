@@ -304,12 +304,8 @@ fn marks_open_make_up_window_as_submittable() {
     );
     assert_eq!(HomeworkState::LateOpen.group(), HomeworkGroup::Unfinished);
     assert_eq!(HomeworkState::LateOpen.label(), "可补交");
-    // 窗口已關閉或未知時仍是逾期。
-    for make_up in [
-        MakeUpStatus::Closed,
-        MakeUpStatus::Unknown,
-        MakeUpStatus::NotApplicable,
-    ] {
+    // 窗口已關閉或沒有補交安排時仍是逾期。
+    for make_up in [MakeUpStatus::Closed, MakeUpStatus::NotApplicable] {
         let details = SubmissionDetails {
             make_up,
             ..SubmissionDetails::default()

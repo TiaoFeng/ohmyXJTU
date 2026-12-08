@@ -13,7 +13,7 @@ use ratatui::style::{Color, Modifier};
 use crate::config::AccessPolicy;
 use crate::domain::attendance_match::LessonAttendance;
 use crate::domain::homework::{
-    HomeworkGroup, HomeworkInput, HomeworkItem, SubmissionDetails, aggregate,
+    HomeworkGroup, HomeworkInput, HomeworkItem, MakeUpStatus, SubmissionDetails, aggregate,
 };
 use crate::domain::semester::TermCode;
 use crate::domain::todo::{Priority, SortMode, Task};
@@ -2855,6 +2855,7 @@ fn homework_detail_prioritizes_grading_state() {
                 latest_at: Some("2026-09-20T10:00:00Z".to_owned()),
                 student_submitted: true,
                 score: Some(100.0),
+                make_up: MakeUpStatus::Closed,
                 ..SubmissionDetails::default()
             },
             ..homework_input("已评分作业", "2026-10-01 23:59:59", 1)
@@ -2877,6 +2878,10 @@ fn homework_detail_prioritizes_grading_state() {
         !text.contains("教师录入"),
         "有學生提交時不該說分數由教師錄入：\n{text}"
     );
+    assert!(
+        !text.contains("补交："),
+        "已提交時不應顯示補交窗口：\n{text}"
+    );
 
     // 沒有學生提交、只有教師記分：保留說明。
     let items = aggregate(
@@ -2898,6 +2903,65 @@ fn homework_detail_prioritizes_grading_state() {
     assert!(
         text.contains("教师录入"),
         "無學生提交時應說明分數來源：\n{text}"
+    );
+}
+
+/// 提交狀態讀不到時，評分顯示「未知」而不是「未评分」。
+#[test]
+fn homework_detail_reports_unknown_score() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-09-28T12:00:00+08:00").expect("固定时间");
+    let items = aggregate(
+        &[HomeworkInput {
+            submission_count: None,
+            note: Some("会话已过期".to_owned()),
+            ..homework_input("待核实作业", "2026-10-01 23:59:59", 0)
+        }],
+        now,
+    );
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Homework;
+    app.homework_group = HomeworkGroup::Unknown;
+    app.homework = Page::Ready(homework_data(items, None));
+    app.homework_detail = true;
+
+    let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("状态：待核实"), "{text}");
+    assert!(
+        text.contains("评分：未知"),
+        "不得把未知說成未评分：\n{text}"
+    );
+    assert!(!text.contains("评分：未评分"), "{text}");
+}
+
+/// 可補交的作業在詳情中提示補交截止時間。
+#[test]
+fn homework_detail_shows_open_make_up_window() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-09-28T12:00:00+08:00").expect("固定时间");
+    let items = aggregate(
+        &[HomeworkInput {
+            details: SubmissionDetails {
+                make_up: MakeUpStatus::Open,
+                make_up_deadline: Some("2026-12-07T15:46:00Z".to_owned()),
+                ..SubmissionDetails::default()
+            },
+            ..homework_input("可补交作业", "2026-09-01 23:59:59", 0)
+        }],
+        now,
+    );
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Homework;
+    app.homework = Page::Ready(homework_data(items, None));
+    app.homework_detail = true;
+
+    let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("状态：可补交"), "{text}");
+    assert!(
+        text.contains("补交：可补交（截止 2026-12-07 23:46）"),
+        "應提示補交截止：\n{text}"
     );
 }
 

@@ -83,7 +83,9 @@ pub(super) fn homework_lines(item: &HomeworkItem, width: usize) -> Vec<Line<'sta
         }
         MakeUpStatus::NotApplicable | MakeUpStatus::Unknown => {}
     }
-    if item.state == HomeworkState::LateSubmitted
+    // 補交資訊依提交事實顯示，不依狀態：已評分時狀態會被「已评分」蓋過，
+    // 但補交仍應看得到。
+    if item.details.is_make_up == Some(true)
         && let Some(at) = item.details.latest_at.as_deref()
     {
         push_wrapped(
@@ -93,7 +95,7 @@ pub(super) fn homework_lines(item: &HomeworkItem, width: usize) -> Vec<Line<'sta
             width,
         );
     }
-    if item.state == HomeworkState::Graded {
+    if item.state == HomeworkState::Graded && !item.details.student_submitted {
         push_wrapped(
             &mut lines,
             "说明：未读到学生提交记录，分数由教师录入（可能为线下提交）",

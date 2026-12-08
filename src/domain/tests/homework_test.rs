@@ -328,6 +328,7 @@ fn aggregate_carries_submission_details() {
     let mut item = input("已交作业", Some("2026-09-30T23:59:00+08:00"), Some(1));
     item.details = SubmissionDetails {
         latest_at: Some("2026-09-29T10:00:00+08:00".to_owned()),
+        student_submitted: true,
         is_make_up: Some(true),
         score: Some(95.5),
         make_up: MakeUpStatus::Closed,
@@ -336,5 +337,50 @@ fn aggregate_carries_submission_details() {
     let result = aggregate(&[item], now());
     assert_eq!(result[0].details.score, Some(95.5));
     assert_eq!(result[0].details.make_up, MakeUpStatus::Closed);
-    assert_eq!(result[0].state, HomeworkState::LateSubmitted);
+    assert_eq!(result[0].state, HomeworkState::Graded);
+}
+
+/// 已評分優先於提交狀態：有提交也要顯示「已评分」，未評分才顯示提交結果。
+#[test]
+fn grading_takes_priority_over_submission_state() {
+    let graded = SubmissionDetails {
+        latest_at: Some("2026-09-27T10:00:00+08:00".to_owned()),
+        student_submitted: true,
+        score: Some(100.0),
+        ..SubmissionDetails::default()
+    };
+    assert_eq!(
+        judge(Some(1), Some("2026-09-30T23:59:00+08:00"), &graded, now()),
+        HomeworkState::Graded,
+        "按時提交且已評分"
+    );
+    assert_eq!(
+        judge(Some(1), Some("2026-09-26T23:59:00+08:00"), &graded, now()),
+        HomeworkState::Graded,
+        "已評分時不顯示補交"
+    );
+    assert_eq!(
+        judge(None, None, &graded, now()),
+        HomeworkState::Graded,
+        "提交數讀不到時，分數仍是完成的正向證據"
+    );
+
+    // 未評分：保留已补交／已完成的區分。
+    let ungraded = SubmissionDetails {
+        latest_at: Some("2026-09-27T10:00:00+08:00".to_owned()),
+        student_submitted: true,
+        ..SubmissionDetails::default()
+    };
+    assert_eq!(
+        judge(Some(1), Some("2026-09-30T23:59:00+08:00"), &ungraded, now()),
+        HomeworkState::Completed
+    );
+    let late = SubmissionDetails {
+        is_make_up: Some(true),
+        ..ungraded.clone()
+    };
+    assert_eq!(
+        judge(Some(1), Some("2026-09-26T23:59:00+08:00"), &late, now()),
+        HomeworkState::LateSubmitted
+    );
 }

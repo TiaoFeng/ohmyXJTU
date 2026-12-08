@@ -683,6 +683,7 @@ impl Worker {
                 input.description = summary.description;
                 input.details = SubmissionDetails {
                     latest_at: summary.latest_at,
+                    student_submitted: summary.count.is_some_and(|count| count > 0),
                     is_make_up: summary.is_make_up,
                     score: summary.score,
                     make_up: match summary.make_up_open {

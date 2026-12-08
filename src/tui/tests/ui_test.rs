@@ -12,7 +12,9 @@ use ratatui::style::{Color, Modifier};
 
 use crate::config::AccessPolicy;
 use crate::domain::attendance_match::LessonAttendance;
-use crate::domain::homework::{HomeworkGroup, HomeworkInput, HomeworkItem, aggregate};
+use crate::domain::homework::{
+    HomeworkGroup, HomeworkInput, HomeworkItem, SubmissionDetails, aggregate,
+};
 use crate::domain::semester::TermCode;
 use crate::domain::todo::{Priority, SortMode, Task};
 use crate::model::{ActivityDetailView, FlowData, LessonEntry, ScheduleData};
@@ -2841,6 +2843,62 @@ fn homework_detail_caps_the_attachment_list() {
     assert!(text.contains("附件5.pdf"), "应列出前几项：\n{text}");
     assert!(!text.contains("附件6.pdf"), "超出的附件不应列出：\n{text}");
     assert!(text.contains("…另有 2 个"), "应注明剩余数量：\n{text}");
+}
+
+/// 已評分時狀態優先顯示「已评分」；沒有學生提交記錄才提示分數由教師錄入。
+#[test]
+fn homework_detail_prioritizes_grading_state() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-09-28T12:00:00+08:00").expect("固定时间");
+    let items = aggregate(
+        &[HomeworkInput {
+            details: SubmissionDetails {
+                latest_at: Some("2026-09-20T10:00:00Z".to_owned()),
+                student_submitted: true,
+                score: Some(100.0),
+                ..SubmissionDetails::default()
+            },
+            ..homework_input("已评分作业", "2026-10-01 23:59:59", 1)
+        }],
+        now,
+    );
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Homework;
+    // 已評分歸「已完成」分組，預設的「未完成」分頁看不到它。
+    app.homework_group = HomeworkGroup::Completed;
+    app.homework = Page::Ready(homework_data(items, None));
+    app.homework_detail = true;
+
+    let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("状态：已评分"), "已評分應優先顯示：\n{text}");
+    assert!(text.contains("评分：100 分"), "應顯示分數：\n{text}");
+    assert!(
+        !text.contains("教师录入"),
+        "有學生提交時不該說分數由教師錄入：\n{text}"
+    );
+
+    // 沒有學生提交、只有教師記分：保留說明。
+    let items = aggregate(
+        &[HomeworkInput {
+            details: SubmissionDetails {
+                score: Some(88.5),
+                ..SubmissionDetails::default()
+            },
+            ..homework_input("线下作业", "2026-10-01 23:59:59", 0)
+        }],
+        now,
+    );
+    app.homework = Page::Ready(homework_data(items, None));
+    app.homework_scroll.reset();
+    let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("状态：已评分"), "{text}");
+    assert!(text.contains("评分：88.5 分"), "{text}");
+    assert!(
+        text.contains("教师录入"),
+        "無學生提交時應說明分數來源：\n{text}"
+    );
 }
 
 /// 讀不出正文時顯示原因：不得靜默地看起來「這項活動沒有說明」。

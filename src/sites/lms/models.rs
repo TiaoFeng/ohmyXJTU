@@ -6,8 +6,9 @@
 use serde::Deserialize;
 
 use super::super::{
-    lenient_array, lenient_bool, optional_string_lenient, optional_string_or_number,
-    optional_string_or_number_lenient, optional_u64_lenient, string_lenient, string_or_number,
+    lenient_array, lenient_bool, optional_f64_lenient, optional_string_lenient,
+    optional_string_or_number, optional_string_or_number_lenient, optional_u64_lenient,
+    string_lenient, string_or_number,
 };
 use super::html;
 
@@ -317,6 +318,9 @@ pub struct LmsActivity {
     #[serde(default, deserialize_with = "lenient_array")]
     pub uploads: Vec<LmsUpload>,
     /// 伺服器記錄的提交次數（接受數字與可解析的數字字串）。
+    ///
+    /// **僅供診斷統計，不得用來判定提交狀態**：實測會少算（補交與教師記分的
+    /// 提交都不計入，明明列表有記錄卻回 0）。提交狀態一律以提交列表為準。
     #[serde(default, deserialize_with = "optional_u64_lenient")]
     pub user_submit_count: Option<u64>,
     /// 是否已發布。
@@ -419,6 +423,9 @@ impl LmsActivity {
 /// 所有欄位都採寬容讀取：提交記錄的**筆數**決定作業是「已完成」還是「未提交」，
 /// 因此任何欄位讀不出來時只損失該欄位，不可讓整筆記錄被跳過（參考實作對這些
 /// 欄位同樣以 `safeString`／`safeInt` 讀取，讀不到就給預設值）。
+///
+/// 判定提交狀態請用 [`Self::is_student_submission`]（教師代記錄的提交不算），
+/// 判定是否已評分請看 [`Self::final_score`]。
 #[derive(Debug, Clone, Deserialize)]
 pub struct LmsSubmission {
     /// 提交識別碼；讀不出來時為 `None`（本程式不以此欄位判斷任何事）。
@@ -448,6 +455,27 @@ pub struct LmsSubmission {
     /// 分數。
     #[serde(default)]
     pub score: Option<serde_json::Value>,
+    /// 最終分數（教師評定）。
+    ///
+    /// 樣本中教師給的分數只出現在此欄位（`score` 為 `null`），因此「已評分」
+    /// 的判定必須看它，而不是只看 [`Self::score`]。
+    #[serde(default, deserialize_with = "optional_f64_lenient")]
+    pub final_score: Option<f64>,
+    /// 是否為補交。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub is_make_up: Option<bool>,
+    /// 是否為草稿（草稿不是有效提交）。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub is_draft: Option<bool>,
+    /// 是否由教師代為記錄提交／評分。
+    ///
+    /// 教師記分時建立的記錄不屬於「學生本人提交」：樣本中這種記錄的
+    /// `marked_submitted` 為 `false`、沒有學生附件，只有 `final_score`。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub submit_by_instructor: Option<bool>,
+    /// 學生端是否已標記提交（樣本中教師記錄為 `false`）。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub marked_submitted: Option<bool>,
     /// 批註。
     #[serde(default, deserialize_with = "optional_string_lenient")]
     pub comment: Option<String>,
@@ -462,14 +490,50 @@ impl LmsSubmission {
             .filter(|value| !value.trim().is_empty())
     }
 
-    /// 是否計入有效提交（排除非最新版本）。
+    /// 是否計入有效提交（排除非最新版本與草稿）。
     ///
     /// 「有效提交」的單一判據：作業清單的「已完成」與詳情頁的計數都必須
     /// 使用它。`is_latest_version` 缺失時無法證明是舊版本，仍計入（介面
-    /// 另以「未知」標示）。草稿／撤回的精確判據（`status`、`can_retract`
-    /// 等語意）尚待實網脫敏樣本核實，暫不臆測。
+    /// 另以「未知」標示）；`is_draft` 缺失時同理。草稿不是提交，`Some(true)`
+    /// 時排除。
     pub fn is_effective(&self) -> bool {
-        self.is_latest_version != Some(false)
+        self.is_latest_version != Some(false) && self.is_draft != Some(true)
+    }
+
+    /// 是否為學生本人的有效提交。
+    ///
+    /// 教師代為記錄提交／評分時建立的記錄（`submit_by_instructor`）不算：
+    /// 樣本中它沒有學生附件、`marked_submitted` 為 `false`，只有分數。把它
+    /// 算成「已提交」會讓「未繳但有分數」的情形失去可區分的資訊。
+    pub fn is_student_submission(&self) -> bool {
+        self.is_effective() && self.submit_by_instructor != Some(true)
+    }
+
+    /// 顯示用的分數：優先教師評定的 [`Self::final_score`]，其次舊的 `score`。
+    ///
+    /// 伺服器對分數的型別並不統一（`90`、`"90"`、`90.5`、`null`），舊欄位的
+    /// 字串值要去掉引號才看得懂。
+    pub fn display_score(&self) -> Option<String> {
+        if let Some(score) = self.final_score {
+            return Some(score.to_string());
+        }
+        match self.score.as_ref()? {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(text) => {
+                let text = text.trim();
+                (!text.is_empty()).then(|| text.to_owned())
+            }
+            other => Some(other.to_string()),
+        }
+    }
+
+    /// 數值化的分數（供是否已評分的判斷；顯示請用 [`Self::display_score`]）。
+    fn numeric_score(&self) -> Option<f64> {
+        self.final_score.or_else(|| match self.score.as_ref()? {
+            serde_json::Value::Number(number) => number.as_f64(),
+            serde_json::Value::String(text) => text.trim().parse().ok(),
+            _ => None,
+        })
     }
 }
 
@@ -493,27 +557,44 @@ impl LmsSubmissionList {
         self.list.len()
     }
 
-    /// 有效提交數。
+    /// 學生本人的有效提交數。
     ///
-    /// 判據為 [`LmsSubmission::is_effective`]（單一定義）；介面顯示必須
+    /// 判據為 [`LmsSubmission::is_student_submission`]（單一定義）；介面顯示必須
     /// 與此保持一致。被跳過的記錄不計入，因此有跳過時這個數字可能偏低——
-    /// 需要「能否確認」的判斷請用 [`Self::confirmed_effective_count`]。
-    pub fn effective_count(&self) -> usize {
+    /// 需要「能否確認」的判斷請用 [`Self::confirmed_student_count`]。
+    pub fn student_count(&self) -> usize {
         self.list
             .iter()
-            .filter(|submission| submission.is_effective())
+            .filter(|submission| submission.is_student_submission())
             .count()
     }
 
-    /// 可確認的有效提交數；`None` 代表無法確認（應顯示「待核实」）。
+    /// 最新的學生有效提交（依提交時間；沒有時間者視為最舊）。
+    pub fn latest_student(&self) -> Option<&LmsSubmission> {
+        self.list
+            .iter()
+            .filter(|submission| submission.is_student_submission())
+            .max_by(|left, right| left.timestamp().cmp(&right.timestamp()))
+    }
+
+    /// 最新一筆可讀的分數（取最新而非最大值：重新評分時舊的高分不該蓋過新分）。
+    pub fn latest_score(&self) -> Option<f64> {
+        self.list
+            .iter()
+            .filter(|submission| submission.is_effective() && submission.numeric_score().is_some())
+            .max_by(|left, right| left.timestamp().cmp(&right.timestamp()))
+            .and_then(LmsSubmission::numeric_score)
+    }
+
+    /// 可確認的學生有效提交數；`None` 代表無法確認（應顯示「待核实」）。
     ///
-    /// 已有至少一筆有效提交時判定不受影響：多一筆讀不出來的記錄只會讓真實數字
-    /// 更大，不會改變「已提交」。一筆有效提交都沒有、卻有記錄讀不出來時，讀不出來
+    /// 已有至少一筆學生提交時判定不受影響：多一筆讀不出來的記錄只會讓真實數字
+    /// 更大，不會改變「已提交」。一筆學生提交都沒有、卻有記錄讀不出來時，讀不出來
     /// 的那筆可能才是有效提交，因此回 `None`——當成「零筆提交」會讓作業被誤判成
     /// 「未提交／逾期」（見 `domain::homework::judge` 的規則）。
-    pub fn confirmed_effective_count(&self) -> Option<usize> {
-        let effective = self.effective_count();
-        (effective > 0 || self.skipped == 0).then_some(effective)
+    pub fn confirmed_student_count(&self) -> Option<usize> {
+        let count = self.student_count();
+        (count > 0 || self.skipped == 0).then_some(count)
     }
 
     /// 有記錄無法解析時的說明；沒有跳過任何記錄時為 `None`。
@@ -524,4 +605,25 @@ impl LmsSubmissionList {
         (self.skipped > 0)
             .then(|| format!("无法确认提交状态：有 {} 条提交记录无法解析", self.skipped))
     }
+}
+
+/// 補交記錄（`/api/homework/{id}/students/{uid}/make-up-record`）。
+///
+/// 回應為 `{"make_up_record": {...}}`；空物件代表沒有任何補交安排。這是網頁
+/// 顯示「補繳」按鈕所用的同一個來源，因此「是否還能補交」以它為準，而不是
+/// 活動詳情的 `need_make_up`（樣本中它在補交已關閉時仍為 `true`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct LmsMakeUpRecord {
+    /// 是否已（補）提交。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub has_submitted: Option<bool>,
+    /// 補交窗口是否已關閉。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub make_up_is_closed: Option<bool>,
+    /// 補交截止時間。
+    #[serde(default, deserialize_with = "optional_string_lenient")]
+    pub closed_time: Option<String>,
+    /// 最後更新時間。
+    #[serde(default, deserialize_with = "optional_string_lenient")]
+    pub last_updated_time: Option<String>,
 }

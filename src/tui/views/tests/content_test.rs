@@ -68,8 +68,11 @@ fn homework_detail_panel_fits_the_widest_status_line() {
     // 「　提交单位：小组」是提交單位三種寫法中最寬的一種（其餘同寬）。
     for state in [
         HomeworkState::Pending,
+        HomeworkState::LateOpen,
         HomeworkState::Overdue,
+        HomeworkState::LateSubmitted,
         HomeworkState::Completed,
+        HomeworkState::Graded,
         HomeworkState::Unknown,
     ] {
         let line = format!("状态：{}{}", state.label(), "　提交单位：小组");

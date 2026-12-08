@@ -2224,7 +2224,34 @@ impl FakeHomeworkSite {
                     login_page().as_bytes(),
                 ));
             }
+            // 詳情聲稱有提交時回一筆有效提交：`user_submit_count` 不再是捷徑
+            //（真實樣本中它會少算），提交列表才是判據。
+            let declared = url
+                .split("/activities/")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .and_then(|id| {
+                    self.details
+                        .iter()
+                        .find(|(candidate, _)| *candidate == id)
+                        .and_then(|(_, payload)| payload.get("user_submit_count"))
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .unwrap_or(0);
+            if declared > 0 {
+                return Ok(json(serde_json::json!({
+                    "list": [{
+                        "id": 1,
+                        "is_latest_version": true,
+                        "submitted_at": "2026-09-30T10:00:00Z"
+                    }]
+                })));
+            }
             return Ok(json(serde_json::json!({ "list": [] })));
+        }
+        if url.contains("/make-up-record") {
+            // 預設沒有補交安排；需要的測試可另外覆寫回應。
+            return Ok(json(serde_json::json!({ "make_up_record": {} })));
         }
         panic!("未预期的请求：{url}");
     }
@@ -2973,8 +3000,9 @@ fn homework_reports_user_page_failure_once_without_repeated_requests() {
     );
 }
 
+/// 詳情的 `user_submit_count` 會少算（樣本：補交後仍為 0）：提交列表才是判據。
 #[test]
-fn homework_uses_detail_submit_count_without_submission_request() {
+fn homework_trusts_submission_list_over_detail_submit_count() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let tracker = Arc::clone(&seen);
     let mut harness = harness(move |request: &HttpRequest| {
@@ -2987,21 +3015,40 @@ fn homework_uses_detail_submit_count_without_submission_request() {
         }
         if url.ends_with("/courses/1/activities") {
             return Ok(json(serde_json::json!({ "activities": [
-                { "id": "11", "type": "homework", "title": "已交作业" },
-                { "id": "12", "type": "homework", "title": "未交作业" },
+                { "id": "11", "type": "homework", "title": "补交作业",
+                  "end_time": "2026-10-01 23:59:59" },
+                { "id": "12", "type": "homework", "title": "未交作业",
+                  "end_time": "2026-10-01 23:59:59" },
             ]})));
+        }
+        if url.ends_with("/user/index") {
+            return Ok(HttpResponse::new(200, &url, USER_PAGE.as_bytes()));
         }
         if url.ends_with("/api/activities/11") {
             return Ok(json(serde_json::json!({
-                "id": "11", "type": "homework", "title": "已交作业",
-                "submit_by_group": false, "user_submit_count": 2
+                "id": "11", "type": "homework", "title": "补交作业",
+                "end_time": "2026-10-01 23:59:59",
+                "submit_by_group": false, "user_submit_count": 0
             })));
         }
         if url.ends_with("/api/activities/12") {
             return Ok(json(serde_json::json!({
                 "id": "12", "type": "homework", "title": "未交作业",
+                "end_time": "2026-10-01 23:59:59",
                 "submit_by_group": false, "user_submit_count": 0
             })));
+        }
+        if url.contains("/activities/11/") && url.contains("/submission_list") {
+            return Ok(json(serde_json::json!({ "list": [
+                { "id": 1, "is_latest_version": true, "is_make_up": true,
+                  "submitted_at": "2026-11-01T10:00:00Z" }
+            ]})));
+        }
+        if url.contains("/activities/12/") && url.contains("/submission_list") {
+            return Ok(json(serde_json::json!({ "list": [] })));
+        }
+        if url.contains("/make-up-record") {
+            return Ok(json(serde_json::json!({ "make_up_record": {} })));
         }
         panic!("未预期的请求：{url}");
     });
@@ -3020,18 +3067,20 @@ fn homework_uses_detail_submit_count_without_submission_request() {
             .find(|item| item.title == title)
             .unwrap_or_else(|| panic!("找不到作业 {title}"))
     };
-    assert_eq!(by_title("已交作业").state, HomeworkState::Completed);
-    assert_eq!(by_title("未交作业").state, HomeworkState::Pending);
+    assert_eq!(
+        by_title("补交作业").state,
+        HomeworkState::LateSubmitted,
+        "詳情說 0 筆、列表有補交時不得判為逾期"
+    );
+    assert_eq!(by_title("未交作业").state, HomeworkState::Overdue);
     assert!(last.issues.is_empty());
 
     let url_list = seen.lock().expect("lock").clone();
     assert!(
-        !url_list.iter().any(|url| url.contains("/submission_list")),
-        "详情提供 user_submit_count 时不应再查提交列表：{url_list:?}"
-    );
-    assert!(
-        !url_list.iter().any(|url| url.ends_with("/user/index")),
-        "不应为已确定的状态查询用户信息：{url_list:?}"
+        url_list
+            .iter()
+            .any(|url| url.contains("/activities/11/") && url.contains("/submission_list")),
+        "必須查提交列表：{url_list:?}"
     );
 }
 
@@ -7004,6 +7053,15 @@ fn homework_continues_with_the_remembered_term_when_attendance_times_out() {
                 "end_time": "2026-10-01 23:59:59",
                 "submit_by_group": false, "user_submit_count": 0,
             })));
+        }
+        if url.ends_with("/user/index") {
+            return Ok(HttpResponse::new(200, url, USER_PAGE.as_bytes()));
+        }
+        if url.contains("/submission_list") {
+            return Ok(json(serde_json::json!({ "list": [] })));
+        }
+        if url.contains("/make-up-record") {
+            return Ok(json(serde_json::json!({ "make_up_record": {} })));
         }
         panic!("未预期的请求：{url}");
     });

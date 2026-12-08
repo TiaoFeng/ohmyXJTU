@@ -694,6 +694,7 @@ fn homework_event_updates_groups_and_counts() {
             description: None,
             submit_by_group: Some(false),
             submission_count: Some(0),
+            details: Default::default(),
             note: None,
         }],
         chrono::DateTime::parse_from_rfc3339("2026-09-28T12:00:00+08:00").expect("固定时间"),
@@ -1707,6 +1708,7 @@ fn homework_items(entries: &[(&str, &str)]) -> Vec<HomeworkItem> {
             description: None,
             submit_by_group: Some(false),
             submission_count: Some(0),
+            details: Default::default(),
             note: None,
         })
         .collect();

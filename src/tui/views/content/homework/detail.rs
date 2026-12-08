@@ -7,9 +7,10 @@ use chrono::{DateTime, FixedOffset};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::domain::homework::HomeworkItem;
+use crate::domain::homework::{HomeworkItem, HomeworkState, MakeUpStatus};
 use crate::domain::todo::Task;
 use crate::sites::lms::ActivityKind;
+use crate::tone::Tone;
 use crate::tui::theme::THEME;
 
 use super::super::{deadline_label, push_description, push_multiline, push_wrapped};
@@ -56,6 +57,50 @@ pub(super) fn homework_lines(item: &HomeworkItem, width: usize) -> Vec<Line<'sta
         status.width()
     );
     lines.push(status);
+    // 評分：有分數時顯示分數，沒有時明確顯示「未评分」。
+    match item.details.score {
+        Some(score) => push_wrapped(
+            &mut lines,
+            format!("评分：{} 分", score_label(score)),
+            THEME.status_style(Tone::Success),
+            width,
+        ),
+        None => push_wrapped(&mut lines, "评分：未评分", THEME.muted_style(), width),
+    }
+    // 補交窗口：只有真的查到才顯示（未查詢或沒有補交安排時保持安靜）。
+    match item.details.make_up {
+        MakeUpStatus::Open => {
+            let text = match item.details.make_up_deadline.as_deref() {
+                Some(deadline) => {
+                    format!("补交：可补交（截止 {}）", deadline_label(Some(deadline)))
+                }
+                None => "补交：可补交".to_owned(),
+            };
+            push_wrapped(&mut lines, text, THEME.status_style(Tone::Warning), width);
+        }
+        MakeUpStatus::Closed => {
+            push_wrapped(&mut lines, "补交：已关闭", THEME.muted_style(), width);
+        }
+        MakeUpStatus::NotApplicable | MakeUpStatus::Unknown => {}
+    }
+    if item.state == HomeworkState::LateSubmitted
+        && let Some(at) = item.details.latest_at.as_deref()
+    {
+        push_wrapped(
+            &mut lines,
+            format!("提交：已补交（{}）", deadline_label(Some(at))),
+            THEME.muted_style(),
+            width,
+        );
+    }
+    if item.state == HomeworkState::Graded {
+        push_wrapped(
+            &mut lines,
+            "说明：未读到学生提交记录，分数由教师录入（可能为线下提交）",
+            THEME.muted_style(),
+            width,
+        );
+    }
     if let Some(note) = &item.note {
         push_wrapped(
             &mut lines,
@@ -69,6 +114,16 @@ pub(super) fn homework_lines(item: &HomeworkItem, width: usize) -> Vec<Line<'sta
         push_description(&mut lines, description, ActivityKind::Homework, width);
     }
     lines
+}
+
+/// 分數的顯示文字：最多一位小數，整數不帶小數點。
+fn score_label(score: f64) -> String {
+    let rounded = (score * 10.0).round() / 10.0;
+    if rounded.fract() == 0.0 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{rounded}")
+    }
 }
 
 /// 任務詳情（`enter` 展開的內容）。

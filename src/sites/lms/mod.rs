@@ -10,7 +10,7 @@ pub mod models;
 
 pub use models::{
     ActivityContent, ActivityKind, BODY_FIELD_TYPE_NOTE, BODY_NOT_OBJECT_NOTE, LmsActivity,
-    LmsCourse, LmsSubmission, LmsSubmissionList, LmsUpload, TOP_LEVEL_BODY_NOTE,
+    LmsCourse, LmsMakeUpRecord, LmsSubmission, LmsSubmissionList, LmsUpload, TOP_LEVEL_BODY_NOTE,
 };
 
 use serde::de::DeserializeOwned;
@@ -124,8 +124,18 @@ pub struct SubmissionSummary {
     /// 是否以小組為單位提交（以活動詳情為準）；`None` 代表詳情缺少該欄位，
     /// 無法判定個人或小組。
     pub submit_by_group: Option<bool>,
-    /// 有效提交數；`None` 代表無法確認。
+    /// 學生本人的有效提交數；`None` 代表無法確認。
     pub count: Option<usize>,
+    /// 最新學生提交的時間（原始字串）。
+    pub latest_at: Option<String>,
+    /// 該最新提交是否為補交；`None` 代表無法確認。
+    pub is_make_up: Option<bool>,
+    /// 分數；`Some` 代表已評分。
+    pub score: Option<f64>,
+    /// 補交窗口是否開着；`None` 代表未查詢或無法確認。
+    pub make_up_open: Option<bool>,
+    /// 補交截止時間（窗口開着時才有意義）。
+    pub make_up_deadline: Option<String>,
     /// 無法確認的原因。
     pub note: Option<String>,
     /// 作業說明與附件（正文＋附件）；`None` 代表詳情沒有可顯示的內容。
@@ -277,51 +287,78 @@ impl<'a> LmsApi<'a> {
         })
     }
 
-    /// 以既有詳情計算作業提交摘要（個人作業可省一次提交列表請求）。
+    /// 以既有詳情計算作業提交摘要。
     ///
-    /// 個人作業優先採用詳情中的 `user_submit_count`（「当前用户提交次数」，有值時
-    /// 可省一次提交列表請求；語意待實網脫敏樣本核實，若有出入只需調整此處）；
-    /// 小組作業一律以詳情確認的 `group_id` 查詢小組提交記錄。
+    /// **一律查詢提交列表**：詳情的 `user_submit_count` 實測會少算（樣本中補交
+    /// 與教師記分的記錄都不計入，明明列表有記錄卻回 0），不能再用來宣告「零筆
+    /// 提交」；補交標記與分數也只有列表才有。
+    ///
+    /// `check_make_up` 為真（已過截止、沒有學生提交、也還沒有分數）時，另查
+    /// 補交記錄：這是網頁顯示「補繳」按鈕所用的同一來源。查詢失敗只損失補交
+    /// 提示，不影響已確認的提交狀態。
     ///
     /// 詳情缺少 `submit_by_group` 時無法判定個人或小組，一律回報「待核实」
     /// 且不發出任何提交查詢（含不查 `/user/index`）。說明欄位與提交狀態同源
     /// （同一次詳情請求），因此所有分支都一併帶上。
-    pub fn submission_summary_for(&mut self, detail: &LmsActivity) -> AppResult<SubmissionSummary> {
+    pub fn submission_summary_for(
+        &mut self,
+        detail: &LmsActivity,
+        check_make_up: bool,
+    ) -> AppResult<SubmissionSummary> {
         let description = detail.body();
 
         let Some(submit_by_group) = detail.submit_by_group else {
             return Ok(SubmissionSummary {
                 submit_by_group: None,
                 count: None,
+                latest_at: None,
+                is_make_up: None,
+                score: None,
+                make_up_open: None,
+                make_up_deadline: None,
                 note: Some(MISSING_SUBMIT_BY_GROUP_NOTE.to_owned()),
                 description,
             });
         };
 
-        if !submit_by_group && let Some(count) = detail.user_submit_count {
-            return Ok(SubmissionSummary {
-                submit_by_group: Some(submit_by_group),
-                // 伺服器值為 u64：在 32 位元目標上 `as usize` 會截斷並可能誤判為
-                // 「未提交」；超出範圍時視為無法確認（`None`）。
-                count: usize::try_from(count).ok(),
-                note: None,
-                description,
-            });
-        }
-
         match self.submissions(&detail.id, submit_by_group, detail.group_id.as_deref()) {
             Ok(list) => {
-                // 有記錄讀不出來且沒有任何已確認的有效提交時回報「待核实」：
-                // 那些記錄可能才是這次有效提交（見 `confirmed_effective_count`）。
-                let count = list.confirmed_effective_count();
+                // 有記錄讀不出來且沒有任何已確認的學生提交時回報「待核实」：
+                // 那些記錄可能才是這次提交（見 `confirmed_student_count`）。
+                let count = list.confirmed_student_count();
                 let note = if count.is_none() {
                     list.unreadable_note()
                 } else {
                     None
                 };
+                let latest = list.latest_student();
+                let latest_at =
+                    latest.and_then(|submission| submission.timestamp().map(str::to_owned));
+                let is_make_up = latest.and_then(|submission| submission.is_make_up);
+                let score = list.latest_score();
+                let (make_up_open, make_up_deadline) =
+                    if check_make_up && count == Some(0) && score.is_none() {
+                        match self.make_up_record(&detail.id) {
+                            Ok(record) => (
+                                record.make_up_is_closed.map(|closed| !closed),
+                                record.closed_time,
+                            ),
+                            // 登入態失效必須向上傳播，交由統一重登流程處理。
+                            Err(err) if err.needs_relogin() => return Err(err),
+                            // 次要查詢失敗不影響已確認的提交狀態：只損失補交提示。
+                            Err(_) => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
                 Ok(SubmissionSummary {
                     submit_by_group: Some(submit_by_group),
                     count,
+                    latest_at,
+                    is_make_up,
+                    score,
+                    make_up_open,
+                    make_up_deadline,
                     note,
                     description,
                 })
@@ -332,6 +369,11 @@ impl<'a> LmsApi<'a> {
             Err(err) => Ok(SubmissionSummary {
                 submit_by_group: Some(submit_by_group),
                 count: None,
+                latest_at: None,
+                is_make_up: None,
+                score: None,
+                make_up_open: None,
+                make_up_deadline: None,
                 note: Some(submission_failure_note(&err)),
                 description,
             }),
@@ -415,6 +457,26 @@ impl<'a> LmsApi<'a> {
             .unwrap_or_else(|| Value::Array(Vec::new()));
         let (list, skipped) = parse_lenient::<LmsSubmission>(list, "查询作业提交记录")?;
         Ok(LmsSubmissionList { list, skipped })
+    }
+
+    /// 查詢補交記錄（與網頁「補繳」按鈕同一來源）。
+    ///
+    /// 空物件代表沒有任何補交安排，不是錯誤；因此外層缺少
+    /// `make_up_record` 時回傳預設值。
+    pub fn make_up_record(&mut self, activity_id: &str) -> AppResult<LmsMakeUpRecord> {
+        let activity_id = checked_id(activity_id, "活动识别码不符合预期格式")?;
+        let user_id = self.user_id()?;
+        let user_id = checked_id(&user_id, "思源学堂用户识别码不符合预期格式")?;
+        let value: Value = self.send_json(
+            HttpRequest::get(format!(
+                "{BASE_URL}/api/homework/{activity_id}/students/{user_id}/make-up-record"
+            )),
+            "查询补交记录",
+        )?;
+        Ok(value
+            .get("make_up_record")
+            .and_then(|record| serde_json::from_value(record.clone()).ok())
+            .unwrap_or_default())
     }
 }
 

@@ -190,7 +190,7 @@ fn unknown_submit_by_group_type_stays_unknown_without_requests() {
     .expect("活动详情");
     assert_eq!(detail.submit_by_group, None, "无法解读时应视为缺漏");
 
-    let summary = api.submission_summary_for(&detail).expect("摘要");
+    let summary = api.submission_summary_for(&detail, false).expect("摘要");
     assert_eq!(summary.submit_by_group, None);
     assert_eq!(summary.count, None, "无法确认时提交数必须为未知");
     assert_eq!(summary.note.as_deref(), Some(MISSING_SUBMIT_BY_GROUP_NOTE));
@@ -584,7 +584,7 @@ fn submission_list_without_expected_fields_is_a_protocol_error() {
         match api.submissions("9001", true, Some("42")) {
             Ok(list) => {
                 assert!(valid, "不该把 {body} 当成提交列表");
-                assert_eq!(list.effective_count(), expected, "{body}");
+                assert_eq!(list.student_count(), expected, "{body}");
             }
             Err(err) => {
                 assert!(!valid, "{body} 应可解析：{err}");
@@ -595,24 +595,25 @@ fn submission_list_without_expected_fields_is_a_protocol_error() {
 }
 
 #[test]
-fn effective_count_excludes_old_versions() {
+fn student_count_excludes_old_versions_and_drafts() {
     let value = json!({
         "list": [
             {"id": 1, "is_latest_version": true},
             {"id": 2, "is_latest_version": false},
             {"id": 3},
             {"id": 4, "is_latest_version": 0},
-            {"id": 5, "is_latest_version": "false"}
+            {"id": 5, "is_latest_version": "false"},
+            {"id": 6, "is_latest_version": true, "is_draft": true}
         ],
     });
 
     let submissions: LmsSubmissionList =
         crate::sites::deserialize_value(value, "查询作业提交记录").unwrap();
-    assert_eq!(submissions.count(), 5);
+    assert_eq!(submissions.count(), 6);
     assert_eq!(
-        submissions.effective_count(),
+        submissions.student_count(),
         2,
-        "旧版本（false／0／\"false\"）不计入有效提交"
+        "旧版本（false／0／\"false\"）与草稿不计入学生提交"
     );
 }
 
@@ -635,7 +636,7 @@ fn incomplete_submission_records_are_still_counted() {
         crate::sites::deserialize_value(value, "查询作业提交记录").expect("应可解析");
     assert_eq!(submissions.count(), 4, "字段缺漏或类型异常不得丢弃整笔记录");
     assert_eq!(submissions.skipped, 0);
-    assert_eq!(submissions.confirmed_effective_count(), Some(4));
+    assert_eq!(submissions.confirmed_student_count(), Some(4));
     assert_eq!(submissions.list[0].id, None, "缺字段的 id 视为缺漏");
     assert_eq!(submissions.list[1].id, None, "null 的 id 视为缺漏");
     assert_eq!(submissions.list[3].id.as_deref(), Some("4"));
@@ -686,7 +687,7 @@ fn unreadable_submission_records_are_reported_as_unknown() {
     assert_eq!(list.count(), 0, "没有任何记录能解析");
     assert_eq!(list.skipped, 3, "无法解析的记录数必须保留");
     assert_eq!(
-        list.confirmed_effective_count(),
+        list.confirmed_student_count(),
         None,
         "有记录读不出来时不得当成零笔提交"
     );
@@ -702,7 +703,7 @@ fn unreadable_submission_records_are_reported_as_unknown() {
         "查询活动详情",
     )
     .expect("活动详情");
-    let summary = api.submission_summary_for(&detail).expect("摘要");
+    let summary = api.submission_summary_for(&detail, false).expect("摘要");
     assert_eq!(summary.count, None, "无法确认时提交数必须为未知");
     let note = summary.note.expect("应说明无法确认的原因");
     assert!(note.contains("3 条提交记录无法解析"), "{note}");
@@ -810,4 +811,139 @@ fn upload_size_labels_follow_the_reference_thresholds() {
     assert_eq!(label(Some(1024 * 1024)).as_deref(), Some("1.0 MB"));
     assert_eq!(label(Some(5 * 1024 * 1024)).as_deref(), Some("5.0 MB"));
     assert_eq!(label(None), None);
+}
+
+/// 分數在 `final_score`，且教師代為記錄的提交不算學生本人的提交。
+///
+/// 樣本：補交記錄由學生建立（`submit_by_instructor=false`、`is_make_up=true`）；
+/// 線下提交後教師記分的記錄則相反（`submit_by_instructor=true`、
+/// `marked_submitted=false`），只有分數。
+#[test]
+fn reads_scores_and_distinguishes_student_submissions() {
+    let value = json!({
+        "list": [
+            {"id": 1, "submitted_at": "2026-12-06T10:00:00Z", "is_latest_version": true,
+             "submit_by_instructor": false, "marked_submitted": true,
+             "is_make_up": true, "final_score": null},
+            {"id": 2, "submitted_at": "2026-12-07T10:00:00Z", "is_latest_version": true,
+             "submit_by_instructor": true, "marked_submitted": false,
+             "is_make_up": false, "final_score": "88.5"}
+        ]
+    });
+
+    let list: LmsSubmissionList =
+        crate::sites::deserialize_value(value, "查询作业提交记录").expect("应可解析");
+    assert_eq!(list.student_count(), 1, "教师记录的提交不算学生提交");
+    assert_eq!(
+        list.latest_student()
+            .and_then(|submission| submission.is_make_up),
+        Some(true)
+    );
+    assert_eq!(list.latest_score(), Some(88.5), "数字字符串应可解析");
+    assert_eq!(list.list[1].display_score().as_deref(), Some("88.5"));
+}
+
+/// 分數取最新一筆，而不是最高分：重新評分時舊分不該蓋過新分。
+#[test]
+fn latest_score_prefers_the_newest_record_over_the_highest() {
+    let value = json!({
+        "list": [
+            {"id": 1, "submitted_at": "2026-12-01T10:00:00Z",
+             "is_latest_version": true, "final_score": 95},
+            {"id": 2, "submitted_at": "2026-12-08T10:00:00Z",
+             "is_latest_version": true, "final_score": 80}
+        ]
+    });
+    let list: LmsSubmissionList =
+        crate::sites::deserialize_value(value, "查询作业提交记录").expect("应可解析");
+    assert_eq!(list.latest_score(), Some(80.0));
+}
+
+/// 補交記錄的欄位寬容解析；空物件代表沒有補交安排。
+#[test]
+fn parses_make_up_records() {
+    let record: LmsMakeUpRecord = crate::sites::deserialize_value(
+        json!({
+            "has_submitted": true,
+            "make_up_is_closed": "false",
+            "closed_time": "2026-12-07T15:46:00Z",
+            "last_updated_time": "2026-12-07T11:48:21Z"
+        }),
+        "补交记录",
+    )
+    .expect("应可解析");
+    assert_eq!(record.has_submitted, Some(true));
+    assert_eq!(record.make_up_is_closed, Some(false), "字串布林应可解析");
+    assert_eq!(record.closed_time.as_deref(), Some("2026-12-07T15:46:00Z"));
+
+    let empty: LmsMakeUpRecord =
+        crate::sites::deserialize_value(json!({}), "补交记录").expect("空物件");
+    assert_eq!(empty, LmsMakeUpRecord::default());
+}
+
+/// 沒有學生提交且需要補交資訊時，摘要會查補交記錄並帶回截止時間。
+#[test]
+fn summary_reports_open_make_up_window() {
+    use std::sync::Arc;
+
+    use crate::config::{AccessPolicy, Config};
+    use crate::http::HttpClient;
+    use crate::http::fake::FakeClient;
+    use crate::session::{AccessMode, SessionManager, SiteKind};
+
+    let client = Arc::new(FakeClient::with_responder(|request: &HttpRequest| {
+        let url = request.url.clone();
+        if url.ends_with("/user/index") {
+            return Ok(HttpResponse::new(
+                200,
+                &url,
+                r#"<script>var globalData = {"user":{"id":7788},"dept":{}};</script>"#,
+            ));
+        }
+        if url.contains("/submission_list") {
+            return Ok(HttpResponse::new(
+                200,
+                &url,
+                r#"{"list": [], "uploads": []}"#,
+            ));
+        }
+        if url.ends_with("/make-up-record") {
+            return Ok(HttpResponse::new(
+                200,
+                &url,
+                r#"{"make_up_record":{"has_submitted":false,"make_up_is_closed":false,"closed_time":"2026-12-07T15:46:00Z"}}"#,
+            ));
+        }
+        panic!("未预期的请求：{url}");
+    }));
+    let direct: Arc<dyn HttpClient> = client.clone();
+    let webvpn: Arc<dyn HttpClient> = client;
+    let config = Config {
+        access_policy: AccessPolicy::Direct,
+        ..Config::default()
+    };
+    let mut session = SessionManager::with_clients(&config, direct, webvpn);
+    session.register(Box::new(LmsSite));
+    session.mark_logged_in(SiteKind::Lms, AccessMode::Direct, Vec::new());
+    let mut api = LmsApi::new(&mut session);
+
+    let detail: LmsActivity = crate::sites::deserialize_value(
+        json!({
+            "id": "9001",
+            "type": "homework",
+            "submit_by_group": false,
+            "end_time": "2026-12-01T15:59:00Z"
+        }),
+        "查询活动详情",
+    )
+    .expect("活动详情");
+
+    let summary = api.submission_summary_for(&detail, true).expect("摘要");
+    assert_eq!(summary.count, Some(0));
+    assert_eq!(summary.score, None);
+    assert_eq!(summary.make_up_open, Some(true));
+    assert_eq!(
+        summary.make_up_deadline.as_deref(),
+        Some("2026-12-07T15:46:00Z")
+    );
 }

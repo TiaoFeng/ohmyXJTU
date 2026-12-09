@@ -115,7 +115,8 @@ pub(super) fn schedule_min_row_width() -> usize {
     schedule_fixed_width() + SCHEDULE_CLASSROOM_MIN_WIDTH + SCHEDULE_COURSE_MIN_WIDTH
 }
 
-/// 作業狀態欄寬（最寬標籤「待提交」「已完成」「待核实」為三個全角字）。
+/// 作業狀態欄寬（全部標籤皆為三個全角字：待提交／可补交／逾期／已补交／
+/// 已完成／已评分／待核实）。
 const HOMEWORK_STATE_WIDTH: usize = 6;
 /// 「小组」欄寬。
 pub(super) const GROUP_WIDTH: usize = 4;

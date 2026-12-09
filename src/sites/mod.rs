@@ -282,6 +282,23 @@ where
     Ok(number)
 }
 
+/// 缺欄位或型別不符時回傳 `None` 的浮點數（接受數字與可解析的數字字串）。
+///
+/// 用於分數這類伺服器型別並不統一的欄位（`90`、`90.5`、`"90"` 都出現過）：
+/// 型別異常時只損失這個數字，不讓整筆記錄解析失敗。
+pub(crate) fn optional_f64_lenient<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let number = match value {
+        Some(serde_json::Value::Number(number)) => number.as_f64(),
+        Some(serde_json::Value::String(text)) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    Ok(number)
+}
+
 /// 寬容布林：接受布林、`0`/`1` 與其字串形式（`true`／`false`／`yes`／`y`／
 /// `no`／`n`）；缺欄位或型別不符時回 `None`。
 ///

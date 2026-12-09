@@ -1434,6 +1434,7 @@ fn homework_page(course_id: &str, activity_id: &str, submitted: usize) -> Homewo
         description: None,
         submit_by_group: Some(false),
         submission_count: Some(submitted),
+        details: Default::default(),
         note: None,
     };
     HomeworkData {
@@ -1906,6 +1907,7 @@ fn page_keys_scroll_detail_only_on_detail_pages() {
                 description: None,
                 submit_by_group: Some(false),
                 submission_count: Some(0),
+                details: Default::default(),
                 note: None,
             },
             HomeworkInput {
@@ -1917,6 +1919,7 @@ fn page_keys_scroll_detail_only_on_detail_pages() {
                 description: None,
                 submit_by_group: Some(false),
                 submission_count: Some(0),
+                details: Default::default(),
                 note: None,
             },
         ],

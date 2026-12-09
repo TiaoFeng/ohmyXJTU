@@ -420,6 +420,7 @@ fn task_page_combines_tasks_and_homework_in_one_list() {
         description: None,
         submit_by_group: Some(false),
         submission_count: Some(0),
+        details: Default::default(),
         note: None,
     };
 
@@ -493,6 +494,7 @@ fn sortable_app(sort: SortMode) -> App {
         description: None,
         submit_by_group: Some(false),
         submission_count: Some(0),
+        details: Default::default(),
         note: None,
     };
 

@@ -18,17 +18,28 @@ fn input(title: &str, end_time: Option<&str>, submission_count: Option<usize>) -
         description: None,
         submit_by_group: Some(false),
         submission_count,
+        details: SubmissionDetails::default(),
         note: None,
     }
+}
+
+/// 以預設補充事實判定（多數測試只關心提交數與截止時間）。
+fn judged(submission_count: Option<usize>, end_time: Option<&str>) -> HomeworkState {
+    judge(
+        submission_count,
+        end_time,
+        &SubmissionDetails::default(),
+        now(),
+    )
 }
 
 #[test]
 fn completed_homework_is_included_as_completed() {
     assert_eq!(
-        judge(Some(1), Some("2026-09-30 23:59:59"), now()),
+        judged(Some(1), Some("2026-09-30 23:59:59")),
         HomeworkState::Completed
     );
-    assert_eq!(judge(Some(3), None, now()), HomeworkState::Completed);
+    assert_eq!(judged(Some(3), None), HomeworkState::Completed);
     assert_eq!(HomeworkState::Completed.group(), HomeworkGroup::Completed);
     assert_eq!(HomeworkState::Completed.label(), "已完成");
 }
@@ -36,18 +47,18 @@ fn completed_homework_is_included_as_completed() {
 #[test]
 fn marks_overdue_only_when_deadline_passed() {
     assert_eq!(
-        judge(Some(0), Some("2026-09-27T23:59:00+08:00"), now()),
+        judged(Some(0), Some("2026-09-27T23:59:00+08:00")),
         HomeworkState::Overdue
     );
     assert_eq!(
-        judge(Some(0), Some("2026-09-30T23:59:00+08:00"), now()),
+        judged(Some(0), Some("2026-09-30T23:59:00+08:00")),
         HomeworkState::Pending
     );
     // 沒有截止時間時不標逾期。
-    assert_eq!(judge(Some(0), None, now()), HomeworkState::Pending);
+    assert_eq!(judged(Some(0), None), HomeworkState::Pending);
     // 無法確認提交狀態時標「待核实」，且不受截止時間影響。
     assert_eq!(
-        judge(None, Some("2026-09-01T00:00:00+08:00"), now()),
+        judged(None, Some("2026-09-01T00:00:00+08:00")),
         HomeworkState::Unknown
     );
 }
@@ -56,17 +67,17 @@ fn marks_overdue_only_when_deadline_passed() {
 fn judges_overdue_by_instant_across_time_offsets() {
     // now 固定為 2026-09-28T12:00:00+08:00；UTC 截止時間以絕對瞬間比較。
     assert_eq!(
-        judge(Some(0), Some("2026-09-28T15:59:00Z"), now()),
+        judged(Some(0), Some("2026-09-28T15:59:00Z")),
         HomeworkState::Pending,
         "15:59Z 即 23:59+08:00，尚未逾期"
     );
     assert_eq!(
-        judge(Some(0), Some("2026-09-28T01:00:00Z"), now()),
+        judged(Some(0), Some("2026-09-28T01:00:00Z")),
         HomeworkState::Overdue,
         "01:00Z 即 09:00+08:00，已逾期"
     );
     assert_eq!(
-        judge(Some(0), Some("2026-09-28T04:00:00Z"), now()),
+        judged(Some(0), Some("2026-09-28T04:00:00Z")),
         HomeworkState::Pending,
         "与 now 同一瞬间（12:00+08:00）不算逾期"
     );
@@ -215,7 +226,157 @@ fn parses_minute_precision_and_fractional_seconds() {
 
     // 分鐘精度的截止時間在逾時後仍必須判為「逾期」（否則會顯示成「待提交」）。
     assert_eq!(
-        judge(Some(0), Some("2026-01-01 23:59"), now()),
+        judged(Some(0), Some("2026-01-01 23:59")),
         HomeworkState::Overdue
+    );
+}
+
+/// 補交：有效提交是補交時標「已补交」，仍屬「已完成」。
+#[test]
+fn marks_make_up_submission_as_late_submitted() {
+    let details = SubmissionDetails {
+        latest_at: Some("2026-09-28T10:00:00Z".to_owned()),
+        is_make_up: Some(true),
+        ..SubmissionDetails::default()
+    };
+    assert_eq!(
+        judge(Some(1), Some("2026-09-26T15:59:00Z"), &details, now()),
+        HomeworkState::LateSubmitted
+    );
+    assert_eq!(
+        HomeworkState::LateSubmitted.group(),
+        HomeworkGroup::Completed
+    );
+    assert_eq!(HomeworkState::LateSubmitted.label(), "已补交");
+}
+
+/// 伺服器沒有補交標記時，以提交時間與截止時間比較。
+#[test]
+fn compares_submission_time_when_make_up_flag_missing() {
+    let late = SubmissionDetails {
+        latest_at: Some("2026-09-28T10:00:00+08:00".to_owned()),
+        ..SubmissionDetails::default()
+    };
+    assert_eq!(
+        judge(Some(1), Some("2026-09-27T23:59:00+08:00"), &late, now()),
+        HomeworkState::LateSubmitted
+    );
+    let on_time = SubmissionDetails {
+        latest_at: Some("2026-09-27T10:00:00+08:00".to_owned()),
+        ..SubmissionDetails::default()
+    };
+    assert_eq!(
+        judge(Some(1), Some("2026-09-27T23:59:00+08:00"), &on_time, now()),
+        HomeworkState::Completed
+    );
+}
+
+/// 沒有學生提交、卻有分數：標「已评分」，不得再標逾期（線下提交後教師記分）。
+#[test]
+fn graded_without_student_submission_is_completed() {
+    let details = SubmissionDetails {
+        score: Some(88.0),
+        ..SubmissionDetails::default()
+    };
+    assert_eq!(
+        judge(Some(0), Some("2026-09-01T00:00:00+08:00"), &details, now()),
+        HomeworkState::Graded
+    );
+    assert_eq!(HomeworkState::Graded.group(), HomeworkGroup::Completed);
+    assert_eq!(HomeworkState::Graded.label(), "已评分");
+    // 提交數讀不到時，分數仍是完成的正向證據。
+    assert_eq!(
+        judge(None, Some("2026-09-01T00:00:00+08:00"), &details, now()),
+        HomeworkState::Graded
+    );
+}
+
+/// 已過截止但補交窗口開着：標「可补交」，仍屬「未完成」。
+#[test]
+fn marks_open_make_up_window_as_submittable() {
+    let details = SubmissionDetails {
+        make_up: MakeUpStatus::Open,
+        ..SubmissionDetails::default()
+    };
+    assert_eq!(
+        judge(Some(0), Some("2026-09-01T00:00:00+08:00"), &details, now()),
+        HomeworkState::LateOpen
+    );
+    assert_eq!(HomeworkState::LateOpen.group(), HomeworkGroup::Unfinished);
+    assert_eq!(HomeworkState::LateOpen.label(), "可补交");
+    // 窗口已關閉或沒有補交安排時仍是逾期。
+    for make_up in [MakeUpStatus::Closed, MakeUpStatus::NotApplicable] {
+        let details = SubmissionDetails {
+            make_up,
+            ..SubmissionDetails::default()
+        };
+        assert_eq!(
+            judge(Some(0), Some("2026-09-01T00:00:00+08:00"), &details, now()),
+            HomeworkState::Overdue,
+            "{make_up:?}"
+        );
+    }
+}
+
+/// 聚合時保留補充事實，供詳情顯示分數與補交資訊。
+#[test]
+fn aggregate_carries_submission_details() {
+    let mut item = input("已交作业", Some("2026-09-30T23:59:00+08:00"), Some(1));
+    item.details = SubmissionDetails {
+        latest_at: Some("2026-09-29T10:00:00+08:00".to_owned()),
+        student_submitted: true,
+        is_make_up: Some(true),
+        score: Some(95.5),
+        make_up: MakeUpStatus::Closed,
+        make_up_deadline: None,
+    };
+    let result = aggregate(&[item], now());
+    assert_eq!(result[0].details.score, Some(95.5));
+    assert_eq!(result[0].details.make_up, MakeUpStatus::Closed);
+    assert_eq!(result[0].state, HomeworkState::Graded);
+}
+
+/// 已評分優先於提交狀態：有提交也要顯示「已评分」，未評分才顯示提交結果。
+#[test]
+fn grading_takes_priority_over_submission_state() {
+    let graded = SubmissionDetails {
+        latest_at: Some("2026-09-27T10:00:00+08:00".to_owned()),
+        student_submitted: true,
+        score: Some(100.0),
+        ..SubmissionDetails::default()
+    };
+    assert_eq!(
+        judge(Some(1), Some("2026-09-30T23:59:00+08:00"), &graded, now()),
+        HomeworkState::Graded,
+        "按時提交且已評分"
+    );
+    assert_eq!(
+        judge(Some(1), Some("2026-09-26T23:59:00+08:00"), &graded, now()),
+        HomeworkState::Graded,
+        "已評分時不顯示補交"
+    );
+    assert_eq!(
+        judge(None, None, &graded, now()),
+        HomeworkState::Graded,
+        "提交數讀不到時，分數仍是完成的正向證據"
+    );
+
+    // 未評分：保留已补交／已完成的區分。
+    let ungraded = SubmissionDetails {
+        latest_at: Some("2026-09-27T10:00:00+08:00".to_owned()),
+        student_submitted: true,
+        ..SubmissionDetails::default()
+    };
+    assert_eq!(
+        judge(Some(1), Some("2026-09-30T23:59:00+08:00"), &ungraded, now()),
+        HomeworkState::Completed
+    );
+    let late = SubmissionDetails {
+        is_make_up: Some(true),
+        ..ungraded.clone()
+    };
+    assert_eq!(
+        judge(Some(1), Some("2026-09-26T23:59:00+08:00"), &late, now()),
+        HomeworkState::LateSubmitted
     );
 }

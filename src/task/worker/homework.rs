@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 
-use crate::domain::homework::{self, HomeworkInput};
+use crate::domain::homework::{self, HomeworkInput, MakeUpStatus, SubmissionDetails};
 use crate::domain::semester::{self, TermCode, TermResolution, TermSource};
 use crate::error::{AppError, AppResult};
 use crate::session::SiteKind;
@@ -185,7 +185,8 @@ fn homework_issues(inputs: &[HomeworkInput]) -> Vec<HomeworkIssue> {
     let mut grouped: Vec<HomeworkIssue> = Vec::new();
     for input in inputs
         .iter()
-        .filter(|input| input.submission_count.is_none())
+        // 已評分但提交數讀不到的作業不算「待核实」：分數已證明作業完成。
+        .filter(|input| input.submission_count.is_none() && input.details.score.is_none())
     {
         let reason = input
             .note
@@ -636,17 +637,26 @@ impl Worker {
         detail: DetailOutcome,
         force: bool,
     ) -> AppResult<HomeworkInput> {
+        // 詳情是較新的權威來源：老師延期或補交安排可能只反映在詳情的截止時間。
+        let end_time = match &detail {
+            Ok(detail) => detail
+                .end_time
+                .clone()
+                .or_else(|| activity.end_time.clone()),
+            Err(_) => activity.end_time.clone(),
+        };
         let mut input = HomeworkInput {
             course_id: course.id.clone(),
             course_name: course.name.clone(),
             activity_id: activity.id.clone(),
             title: activity.display_title(),
-            end_time: activity.end_time.clone(),
+            end_time,
             // 簡要列表常缺少此欄位：先原樣保留，登入成功後由提交摘要覆寫；
             // 摘要失敗時維持 `None`（無法確認），不得預設為個人作業。
             submit_by_group: activity.submit_by_group,
             description: None,
             submission_count: None,
+            details: SubmissionDetails::default(),
             note: None,
         };
 
@@ -660,12 +670,29 @@ impl Worker {
             }
         };
 
-        match self.lms_submission_summary_from_detail(&activity.id, &detail, force) {
+        // 已過截止才需要查補交窗口（摘要內部還會確認真的沒有提交、也沒有分數）。
+        let now = Local::now().fixed_offset();
+        let check_make_up =
+            homework::parse_time(input.end_time.as_deref()).is_some_and(|deadline| deadline < now);
+
+        match self.lms_submission_summary_from_detail(&activity.id, &detail, force, check_make_up) {
             Ok(summary) => {
                 input.submit_by_group = summary.submit_by_group;
                 input.submission_count = summary.count;
                 input.note = summary.note;
                 input.description = summary.description;
+                input.details = SubmissionDetails {
+                    latest_at: summary.latest_at,
+                    student_submitted: summary.count.is_some_and(|count| count > 0),
+                    is_make_up: summary.is_make_up,
+                    score: summary.score,
+                    make_up: match summary.make_up_open {
+                        Some(true) => MakeUpStatus::Open,
+                        Some(false) => MakeUpStatus::Closed,
+                        None => MakeUpStatus::NotApplicable,
+                    },
+                    make_up_deadline: summary.make_up_deadline,
+                };
             }
             // 登入態失效與連線層錯誤向上傳播；其他單項失敗保留「待核实」。
             Err(err) if !is_recoverable(&err) => return Err(err),

@@ -12,7 +12,9 @@ use ratatui::style::{Color, Modifier};
 
 use crate::config::AccessPolicy;
 use crate::domain::attendance_match::LessonAttendance;
-use crate::domain::homework::{HomeworkGroup, HomeworkInput, HomeworkItem, aggregate};
+use crate::domain::homework::{
+    HomeworkGroup, HomeworkInput, HomeworkItem, MakeUpStatus, SubmissionDetails, aggregate,
+};
 use crate::domain::semester::TermCode;
 use crate::domain::todo::{Priority, SortMode, Task};
 use crate::model::{ActivityDetailView, FlowData, LessonEntry, ScheduleData};
@@ -311,6 +313,7 @@ fn homework_input(title: &str, end_time: &str, submitted: usize) -> HomeworkInpu
         description: None,
         submit_by_group: Some(false),
         submission_count: Some(submitted),
+        details: Default::default(),
         note: None,
     }
 }
@@ -424,6 +427,7 @@ fn draws_homework_unknown_warning_with_reason() {
                 description: None,
                 submit_by_group: Some(false),
                 submission_count: None,
+                details: Default::default(),
                 note: Some("无法确认提交状态：思源学堂用户信息解析失败".to_owned()),
             },
         ],
@@ -1364,6 +1368,7 @@ fn homework_rows_trade_group_and_title_detail_when_narrow() {
             description: None,
             submit_by_group: Some(true),
             submission_count: Some(0),
+            details: Default::default(),
             note: None,
         }],
         now,
@@ -1471,6 +1476,7 @@ fn homework_rows_show_full_names_when_terminal_is_wide() {
                 description: None,
                 submit_by_group: Some(false),
                 submission_count: Some(0),
+                details: Default::default(),
                 note: None,
             },
             homework_input("第一章作业", "2026-10-20 23:59:59", 0),
@@ -1959,7 +1965,7 @@ fn agreement_table_grid_aligns_columns_when_it_fits() {
     assert!(rule.contains("───"), "标头下方应为表格细线：{rule}");
 }
 
-/// 詳情計數必須與作業彙總的「有效提交」語義一致（單一判據 is_effective）。
+/// 詳情計數必須與作業彙總的「學生提交」語義一致（單一判據 is_student_submission）。
 #[test]
 fn activity_detail_counts_effective_submissions_consistently() {
     let list: LmsSubmissionList = serde_json::from_str(
@@ -1991,7 +1997,7 @@ fn activity_detail_counts_effective_submissions_consistently() {
     });
     let text = screen_text(terminal.backend());
     assert!(
-        text.contains("提交记录：2 条有效（另有 1 条历史版本）"),
+        text.contains("提交记录：2 条有效（另有 1 条其他记录）"),
         "计数应与汇总语义一致：\n{text}"
     );
     assert!(
@@ -2031,7 +2037,7 @@ fn activity_detail_reports_no_effective_submissions() {
     });
     let text = screen_text(terminal.backend());
     assert!(
-        text.contains("提交记录：暂无有效提交（另有 2 条历史版本）"),
+        text.contains("提交记录：暂无（视为未提交）"),
         "全为旧版本时不得显示为有效提交：\n{text}"
     );
 }
@@ -2153,6 +2159,7 @@ fn homework_detail_shows_unknown_submission_unit() {
             description: None,
             submit_by_group: None,
             submission_count: Some(0),
+            details: Default::default(),
             note: None,
         }],
         now,
@@ -2826,12 +2833,136 @@ fn homework_detail_caps_the_attachment_list() {
     app.homework = Page::Ready(homework_data(items, None));
     app.homework_detail = true;
 
+    // 先繪製一幀讓面板回寫可捲動範圍，再捲到底端：內容比面板高，
+    // 「另有 N 个」在最底端。
+    let _ = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    app.homework_scroll.to_bottom();
     let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
     let text = screen_text(terminal.backend());
     assert!(text.contains("附件（7）："), "数量应为全部附件数：\n{text}");
     assert!(text.contains("附件5.pdf"), "应列出前几项：\n{text}");
     assert!(!text.contains("附件6.pdf"), "超出的附件不应列出：\n{text}");
     assert!(text.contains("…另有 2 个"), "应注明剩余数量：\n{text}");
+}
+
+/// 已評分時狀態優先顯示「已评分」；沒有學生提交記錄才提示分數由教師錄入。
+#[test]
+fn homework_detail_prioritizes_grading_state() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-09-28T12:00:00+08:00").expect("固定时间");
+    let items = aggregate(
+        &[HomeworkInput {
+            details: SubmissionDetails {
+                latest_at: Some("2026-09-20T10:00:00Z".to_owned()),
+                student_submitted: true,
+                score: Some(100.0),
+                make_up: MakeUpStatus::Closed,
+                ..SubmissionDetails::default()
+            },
+            ..homework_input("已评分作业", "2026-10-01 23:59:59", 1)
+        }],
+        now,
+    );
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Homework;
+    // 已評分歸「已完成」分組，預設的「未完成」分頁看不到它。
+    app.homework_group = HomeworkGroup::Completed;
+    app.homework = Page::Ready(homework_data(items, None));
+    app.homework_detail = true;
+
+    let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("状态：已评分"), "已評分應優先顯示：\n{text}");
+    assert!(text.contains("评分：100 分"), "應顯示分數：\n{text}");
+    assert!(
+        !text.contains("教师录入"),
+        "有學生提交時不該說分數由教師錄入：\n{text}"
+    );
+    assert!(
+        !text.contains("补交："),
+        "已提交時不應顯示補交窗口：\n{text}"
+    );
+
+    // 沒有學生提交、只有教師記分：保留說明。
+    let items = aggregate(
+        &[HomeworkInput {
+            details: SubmissionDetails {
+                score: Some(88.5),
+                ..SubmissionDetails::default()
+            },
+            ..homework_input("线下作业", "2026-10-01 23:59:59", 0)
+        }],
+        now,
+    );
+    app.homework = Page::Ready(homework_data(items, None));
+    app.homework_scroll.reset();
+    let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("状态：已评分"), "{text}");
+    assert!(text.contains("评分：88.5 分"), "{text}");
+    assert!(
+        text.contains("教师录入"),
+        "無學生提交時應說明分數來源：\n{text}"
+    );
+}
+
+/// 提交狀態讀不到時，評分顯示「未知」而不是「未评分」。
+#[test]
+fn homework_detail_reports_unknown_score() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-09-28T12:00:00+08:00").expect("固定时间");
+    let items = aggregate(
+        &[HomeworkInput {
+            submission_count: None,
+            note: Some("会话已过期".to_owned()),
+            ..homework_input("待核实作业", "2026-10-01 23:59:59", 0)
+        }],
+        now,
+    );
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Homework;
+    app.homework_group = HomeworkGroup::Unknown;
+    app.homework = Page::Ready(homework_data(items, None));
+    app.homework_detail = true;
+
+    let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("状态：待核实"), "{text}");
+    assert!(
+        text.contains("评分：未知"),
+        "不得把未知說成未评分：\n{text}"
+    );
+    assert!(!text.contains("评分：未评分"), "{text}");
+}
+
+/// 可補交的作業在詳情中提示補交截止時間。
+#[test]
+fn homework_detail_shows_open_make_up_window() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-09-28T12:00:00+08:00").expect("固定时间");
+    let items = aggregate(
+        &[HomeworkInput {
+            details: SubmissionDetails {
+                make_up: MakeUpStatus::Open,
+                make_up_deadline: Some("2026-12-07T15:46:00Z".to_owned()),
+                ..SubmissionDetails::default()
+            },
+            ..homework_input("可补交作业", "2026-09-01 23:59:59", 0)
+        }],
+        now,
+    );
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Homework;
+    app.homework = Page::Ready(homework_data(items, None));
+    app.homework_detail = true;
+
+    let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("状态：可补交"), "{text}");
+    assert!(
+        text.contains("补交：可补交（截止 2026-12-07 23:46）"),
+        "應提示補交截止：\n{text}"
+    );
 }
 
 /// 讀不出正文時顯示原因：不得靜默地看起來「這項活動沒有說明」。
@@ -3129,6 +3260,7 @@ fn homework_detail_shows_note_and_group_submission() {
             description: None,
             submit_by_group: Some(true),
             submission_count: Some(0),
+            details: Default::default(),
             note: Some("需提交 PDF".to_owned()),
         }],
         now,

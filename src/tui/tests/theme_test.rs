@@ -38,7 +38,10 @@ fn attendance_statuses_map_to_semantic_tones() {
 #[test]
 fn homework_states_map_to_semantic_tones() {
     assert_eq!(HomeworkState::Pending.tone(), Tone::Accent);
+    assert_eq!(HomeworkState::LateOpen.tone(), Tone::Warning);
     assert_eq!(HomeworkState::Overdue.tone(), Tone::Danger);
+    assert_eq!(HomeworkState::LateSubmitted.tone(), Tone::Success);
     assert_eq!(HomeworkState::Completed.tone(), Tone::Success);
+    assert_eq!(HomeworkState::Graded.tone(), Tone::Success);
     assert_eq!(HomeworkState::Unknown.tone(), Tone::Warning);
 }

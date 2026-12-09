@@ -1,14 +1,18 @@
 //! 作業彙總。
 //!
-//! 規則：
+//! 規則（提交狀態以學生本人的有效提交為準）：
 //!
-//! - 提交記錄數大於 0：標記「已完成」（存在有效提交；是否評分不在本階段範圍）。
-//! - 提交記錄數為 0 且已過截止時間：標記「逾期」。
-//! - 提交記錄數為 0 且尚在期限內（或無截止時間）：標記「待提交」。
-//! - 提交記錄數無法確認：標記「待核实」，不得誤判為已提交或未提交。
+//! - 有分數：標記「已评分」——評分是比提交更終態的資訊，優先於提交狀態（不論
+//!   有沒有學生提交記錄：可能是線下交給老師、教師代為記分，或補交後才評分）。
+//! - 沒有分數、學生提交數大於 0：補交（伺服器標記，或提交時間晚於截止）標
+//!   「已补交」，否則「已完成」。
+//! - 沒有分數、學生提交數為 0 且已過截止時間：補交窗口開着標「可补交」，
+//!   否則「逾期」。
+//! - 沒有分數、學生提交數為 0 且尚在期限內（或無截止時間）：標記「待提交」。
+//! - 提交狀態無法確認且沒有分數：標記「待核实」，不得誤判為已提交或未提交。
 //!
-//! 「未完成」＝待提交＋逾期。清單依分組（未完成 → 已完成 → 待核實）與截止
-//! 時間排序：同組內較早截止者在前、無截止時間者在最後，同鍵值再按課程、
+//! 「未完成」＝待提交＋可补交＋逾期。清單依分組（未完成 → 已完成 → 待核實）與
+//! 截止時間排序：同組內較早截止者在前、無截止時間者在最後，同鍵值再按課程、
 //! 標題、活動 ID 穩定排序。
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone as _};
@@ -24,10 +28,16 @@ pub(crate) const CAMPUS_UTC_OFFSET_SECS: i32 = 8 * 3600;
 pub enum HomeworkState {
     /// 尚未提交且未逾期。
     Pending,
-    /// 尚未提交且已過截止時間。
+    /// 已過截止，但補交窗口仍開着（仍可補交）。
+    LateOpen,
+    /// 尚未提交且已過截止時間（無法補交或無法確認）。
     Overdue,
+    /// 已補交（逾期後提交）。
+    LateSubmitted,
     /// 已有有效提交（不等同已評分）。
     Completed,
+    /// 已有分數（不論是否有學生提交記錄；不一定已公布）。
+    Graded,
     /// 無法確認提交狀態。
     Unknown,
 }
@@ -37,8 +47,11 @@ impl HomeworkState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Pending => "待提交",
+            Self::LateOpen => "可补交",
             Self::Overdue => "逾期",
+            Self::LateSubmitted => "已补交",
             Self::Completed => "已完成",
+            Self::Graded => "已评分",
             Self::Unknown => "待核实",
         }
     }
@@ -47,8 +60,9 @@ impl HomeworkState {
     pub fn tone(self) -> Tone {
         match self {
             Self::Pending => Tone::Accent,
+            Self::LateOpen => Tone::Warning,
             Self::Overdue => Tone::Danger,
-            Self::Completed => Tone::Success,
+            Self::LateSubmitted | Self::Completed | Self::Graded => Tone::Success,
             Self::Unknown => Tone::Warning,
         }
     }
@@ -56,8 +70,8 @@ impl HomeworkState {
     /// 所屬分組。
     pub fn group(self) -> HomeworkGroup {
         match self {
-            Self::Pending | Self::Overdue => HomeworkGroup::Unfinished,
-            Self::Completed => HomeworkGroup::Completed,
+            Self::Pending | Self::LateOpen | Self::Overdue => HomeworkGroup::Unfinished,
+            Self::LateSubmitted | Self::Completed | Self::Graded => HomeworkGroup::Completed,
             Self::Unknown => HomeworkGroup::Unknown,
         }
     }
@@ -106,8 +120,40 @@ impl HomeworkGroup {
     }
 }
 
+/// 補交窗口的狀態（來源為補交記錄；未查詢時為 [`Self::NotApplicable`]）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MakeUpStatus {
+    /// 未查詢，或沒有補交安排。
+    #[default]
+    NotApplicable,
+    /// 補交窗口開着。
+    Open,
+    /// 補交窗口已關閉。
+    Closed,
+}
+
+/// 提交與評分的補充事實（由站點層組裝）。
+///
+/// 與 [`HomeworkInput::submission_count`] 分開：提交數決定「有沒有交」，這裡的
+/// 事實決定「是不是補交」「有沒有分數」「還能不能補交」。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SubmissionDetails {
+    /// 最新學生提交的時間（原始字串）。
+    pub latest_at: Option<String>,
+    /// 是否有學生本人的有效提交（區分「已评分」是來自提交還是教師記分）。
+    pub student_submitted: bool,
+    /// 該提交是否為補交；`None` 代表無法確認。
+    pub is_make_up: Option<bool>,
+    /// 分數；`Some` 代表已評分。
+    pub score: Option<f64>,
+    /// 補交窗口狀態。
+    pub make_up: MakeUpStatus,
+    /// 補交截止時間（窗口開着時才有意義）。
+    pub make_up_deadline: Option<String>,
+}
+
 /// 彙總輸入（由站點層組裝）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HomeworkInput {
     /// 課程識別碼。
     pub course_id: String,
@@ -125,12 +171,14 @@ pub struct HomeworkInput {
     pub submit_by_group: Option<bool>,
     /// 提交記錄數；`None` 代表無法確認。
     pub submission_count: Option<usize>,
+    /// 提交與評分的補充事實。
+    pub details: SubmissionDetails,
     /// 無法確認提交狀態時的原因（顯示於「待核实」項目）。
     pub note: Option<String>,
 }
 
 /// 彙總輸出。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HomeworkItem {
     /// 課程識別碼。
     pub course_id: String,
@@ -146,6 +194,8 @@ pub struct HomeworkItem {
     pub description: Option<ActivityContent>,
     /// 是否以小組為單位提交；`None` 代表無法確認（詳情缺少該欄位）。
     pub submit_by_group: Option<bool>,
+    /// 提交與評分的補充事實。
+    pub details: SubmissionDetails,
     /// 判定狀態。
     pub state: HomeworkState,
     /// 無法確認提交狀態時的原因（顯示於「待核实」項目）。
@@ -168,15 +218,47 @@ impl HomeworkItem {
 pub fn judge(
     submission_count: Option<usize>,
     end_time: Option<&str>,
+    details: &SubmissionDetails,
     now: DateTime<FixedOffset>,
 ) -> HomeworkState {
+    let deadline = parse_time(end_time);
+    let past_deadline = deadline.is_some_and(|deadline| deadline < now);
+
+    // 評分是比提交更終態的資訊：有分數時一律標「已评分」，不論提交記錄是否存在
+    //（教師可能代為記分，或補交後才評分）。
+    if details.score.is_some() {
+        return HomeworkState::Graded;
+    }
     match submission_count {
         None => HomeworkState::Unknown,
-        Some(0) => match parse_time(end_time) {
-            Some(deadline) if deadline < now => HomeworkState::Overdue,
-            _ => HomeworkState::Pending,
+        Some(0) => {
+            if past_deadline {
+                match details.make_up {
+                    MakeUpStatus::Open => HomeworkState::LateOpen,
+                    _ => HomeworkState::Overdue,
+                }
+            } else {
+                HomeworkState::Pending
+            }
+        }
+        Some(_) => {
+            if submitted_late(details, deadline) {
+                HomeworkState::LateSubmitted
+            } else {
+                HomeworkState::Completed
+            }
+        }
+    }
+}
+
+/// 學生提交是否為補交：伺服器標記優先（截止時間可能被延期），缺失時比較時間。
+fn submitted_late(details: &SubmissionDetails, deadline: Option<DateTime<FixedOffset>>) -> bool {
+    match details.is_make_up {
+        Some(flag) => flag,
+        None => match (parse_time(details.latest_at.as_deref()), deadline) {
+            (Some(submitted), Some(deadline)) => submitted > deadline,
+            _ => false,
         },
-        Some(_) => HomeworkState::Completed,
     }
 }
 
@@ -192,7 +274,13 @@ pub fn aggregate(items: &[HomeworkInput], now: DateTime<FixedOffset>) -> Vec<Hom
             end_time: input.end_time.clone(),
             description: input.description.clone(),
             submit_by_group: input.submit_by_group,
-            state: judge(input.submission_count, input.end_time.as_deref(), now),
+            details: input.details.clone(),
+            state: judge(
+                input.submission_count,
+                input.end_time.as_deref(),
+                &input.details,
+                now,
+            ),
             note: input.note.clone(),
         })
         .collect();

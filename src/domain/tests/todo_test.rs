@@ -153,6 +153,7 @@ fn page_rows_put_tasks_first_with_a_spacer_only_between_sections() {
         end_time: None,
         description: None,
         submit_by_group: Some(false),
+        details: Default::default(),
         state: crate::domain::homework::HomeworkState::Pending,
         note: None,
     }];
@@ -222,6 +223,7 @@ fn homework(activity_id: &str, title: &str, end_time: Option<&str>) -> HomeworkI
         end_time: end_time.map(str::to_owned),
         description: None,
         submit_by_group: Some(false),
+        details: Default::default(),
         state: crate::domain::homework::HomeworkState::Pending,
         note: None,
     }

@@ -7,9 +7,10 @@ use chrono::{DateTime, FixedOffset};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::domain::homework::HomeworkItem;
+use crate::domain::homework::{HomeworkItem, HomeworkState, MakeUpStatus};
 use crate::domain::todo::Task;
 use crate::sites::lms::ActivityKind;
+use crate::tone::Tone;
 use crate::tui::theme::THEME;
 
 use super::super::{deadline_label, push_description, push_multiline, push_wrapped};
@@ -56,6 +57,58 @@ pub(super) fn homework_lines(item: &HomeworkItem, width: usize) -> Vec<Line<'sta
         status.width()
     );
     lines.push(status);
+    // 評分：有分數顯示分數；提交狀態讀不到時不可說成「未评分」。
+    match item.details.score {
+        Some(score) => push_wrapped(
+            &mut lines,
+            format!("评分：{} 分", score_label(score)),
+            THEME.status_style(Tone::Success),
+            width,
+        ),
+        None if item.state == HomeworkState::Unknown => {
+            push_wrapped(&mut lines, "评分：未知", THEME.muted_style(), width)
+        }
+        None => push_wrapped(&mut lines, "评分：未评分", THEME.muted_style(), width),
+    }
+    // 補交窗口只在「尚未提交」的狀態下顯示：已提交／已評分時與補交無關，
+    // 顯示「已关闭」只是噪音，窗口若仍開着還會誤導成「可补交」。
+    if matches!(item.state, HomeworkState::LateOpen | HomeworkState::Overdue) {
+        match item.details.make_up {
+            MakeUpStatus::Open => {
+                let text = match item.details.make_up_deadline.as_deref() {
+                    Some(deadline) => {
+                        format!("补交：可补交（截止 {}）", deadline_label(Some(deadline)))
+                    }
+                    None => "补交：可补交".to_owned(),
+                };
+                push_wrapped(&mut lines, text, THEME.status_style(Tone::Warning), width);
+            }
+            MakeUpStatus::Closed => {
+                push_wrapped(&mut lines, "补交：已关闭", THEME.muted_style(), width);
+            }
+            MakeUpStatus::NotApplicable => {}
+        }
+    }
+    // 補交資訊依提交事實顯示，不依狀態：已評分時狀態會被「已评分」蓋過，
+    // 但補交仍應看得到。
+    if item.details.is_make_up == Some(true)
+        && let Some(at) = item.details.latest_at.as_deref()
+    {
+        push_wrapped(
+            &mut lines,
+            format!("提交：已补交（{}）", deadline_label(Some(at))),
+            THEME.muted_style(),
+            width,
+        );
+    }
+    if item.state == HomeworkState::Graded && !item.details.student_submitted {
+        push_wrapped(
+            &mut lines,
+            "说明：未读到学生提交记录，分数可能由教师录入（或为线下提交）",
+            THEME.muted_style(),
+            width,
+        );
+    }
     if let Some(note) = &item.note {
         push_wrapped(
             &mut lines,
@@ -69,6 +122,16 @@ pub(super) fn homework_lines(item: &HomeworkItem, width: usize) -> Vec<Line<'sta
         push_description(&mut lines, description, ActivityKind::Homework, width);
     }
     lines
+}
+
+/// 分數的顯示文字：最多一位小數，整數不帶小數點。
+fn score_label(score: f64) -> String {
+    let rounded = (score * 10.0).round() / 10.0;
+    if rounded.fract() == 0.0 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{rounded}")
+    }
 }
 
 /// 任務詳情（`enter` 展開的內容）。

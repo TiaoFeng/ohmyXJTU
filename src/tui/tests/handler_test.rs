@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::AccessPolicy;
 use crate::domain::activity::ActivityGroup;
-use crate::domain::homework::{HomeworkInput, aggregate};
+use crate::domain::homework::{ExamDetails, HomeworkInput, SubmissionDetails, aggregate};
 use crate::domain::semester::TermCode;
 use crate::domain::todo::{Priority, SortMode, Task};
 use crate::model::{ActivityDetailView, ScheduleData};
@@ -1336,6 +1336,7 @@ fn lms_activity(id: &str, kind: &str) -> LmsActivity {
         uploads: Vec::new(),
         user_submit_count: None,
         published: None,
+        ..LmsActivity::default()
     }
 }
 
@@ -1410,6 +1411,7 @@ fn o_key_sends_open_activity_for_selected_item() {
         submit_by_group: Some(false),
         submissions: None,
         note: None,
+        ..ActivityDetailView::default()
     });
     press(&mut app, &jobs, KeyCode::Char('o'));
     assert!(
@@ -1458,7 +1460,7 @@ fn o_key_on_homework_page_opens_selected_homework_course() {
     // 尚未載入作業：提示而不送任務。
     press(&mut app, &jobs, KeyCode::Char('o'));
     assert!(rx.try_recv().is_err(), "未加载时不应送出任务");
-    assert_eq!(app.message_text(), Some("请先选择要打开的作业"));
+    assert_eq!(app.message_text(), Some("请先选择要打开的作业或测验"));
 
     app.homework = Page::Ready(homework_page("42", "a-1", 0));
     press(&mut app, &jobs, KeyCode::Char('o'));
@@ -2908,7 +2910,61 @@ fn refresh_on_the_lms_page_keeps_the_current_level() {
     press(&mut app, &jobs, KeyCode::Char('r'));
     assert!(matches!(
         rx.try_recv(),
-        Ok(Job::LoadActivityDetail { activity_id, force: true }) if activity_id == "2"
+        Ok(Job::LoadActivityDetail {
+            activity_id,
+            force: true,
+            ..
+        }) if activity_id == "2"
     ));
     assert_eq!(app.lms.level, LmsLevel::Detail, "详情层刷新应留在详情层");
+}
+
+/// 測驗列按 `o`：以測驗類型送出，才能解析出測驗頁網址。
+#[test]
+fn o_key_on_an_exam_row_opens_the_exam_page() {
+    let (jobs, rx) = channel();
+    let now = chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00+08:00").expect("固定时间");
+    let input = HomeworkInput {
+        course_id: "34883".to_owned(),
+        course_name: "编译原理".to_owned(),
+        activity_id: "31979".to_owned(),
+        title: "第 1 次测验".to_owned(),
+        end_time: Some("2026-12-20 23:59:59".to_owned()),
+        description: None,
+        submit_by_group: Some(false),
+        submission_count: Some(1),
+        details: SubmissionDetails {
+            exam: Some(ExamDetails {
+                attempts_used: Some(1),
+                attempts_max: Some(3),
+                is_started: Some(true),
+                ..ExamDetails::default()
+            }),
+            ..SubmissionDetails::default()
+        },
+        note: None,
+    };
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Homework;
+    app.homework_group = crate::domain::homework::HomeworkGroup::Completed;
+    app.homework = Page::Ready(HomeworkData {
+        term_label: None,
+        courses_skipped: 0,
+        term_options: Vec::new(),
+        items: aggregate(&[input], now),
+        issues: Vec::new(),
+        courses_failed: 0,
+        progress: None,
+    });
+
+    press(&mut app, &jobs, KeyCode::Char('o'));
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(Job::OpenActivity { activity_id, course_id: Some(course_id), kind })
+                if activity_id == "31979" && course_id == "34883" && kind == ActivityKind::Exam
+        ),
+        "应以测验类型打开测验页"
+    );
 }

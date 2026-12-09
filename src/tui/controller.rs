@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::mpsc::Sender;
 
 use crate::credentials::{Credentials, Secret};
+use crate::domain::homework::HomeworkKind;
 use crate::domain::todo::{self, SortMode, Task};
 use crate::sites::lms::ActivityKind;
 use crate::sync::config::{SyncConfig, validate_url};
@@ -76,10 +77,19 @@ fn request_lms(app: &mut App, jobs: &Sender<Job>, force: bool) {
     match app.lms.level {
         LmsLevel::Detail => {
             if let Some(activity_id) = app.lms.detail_activity.clone() {
-                let note = detail_loading_note(app.lms.detail.ready().map(|detail| detail.kind));
+                let kind = app
+                    .lms
+                    .detail_kind
+                    .or_else(|| app.lms.detail.ready().map(|detail| detail.kind))
+                    .unwrap_or(ActivityKind::Unknown);
+                let note = detail_loading_note(Some(kind));
                 // 保留舊詳情（stale）：重新查詢期間畫面不跳。
                 app.lms.detail.start_loading(note);
-                let _ = jobs.send(Job::LoadActivityDetail { activity_id, force });
+                let _ = jobs.send(Job::LoadActivityDetail {
+                    activity_id,
+                    kind,
+                    force,
+                });
                 return;
             }
             app.lms.level = LmsLevel::Activities;
@@ -101,10 +111,11 @@ fn request_lms(app: &mut App, jobs: &Sender<Job>, force: bool) {
     }
 }
 
-/// 活動詳情的載入提示（作業才有提交記錄）。
+/// 活動詳情的載入提示（作業與測驗才有額外的提交／得分查詢）。
 fn detail_loading_note(kind: Option<ActivityKind>) -> &'static str {
     match kind {
         Some(ActivityKind::Homework) => "正在加载活动详情与提交记录…",
+        Some(ActivityKind::Exam) => "正在加载测验详情与得分…",
         _ => "正在加载活动详情…",
     }
 }
@@ -173,10 +184,12 @@ pub(super) fn activate(app: &mut App, jobs: &Sender<Job>) {
                     app.lms.detail.reset_loading(note);
                 }
                 app.lms.detail_activity = Some(activity_id.clone());
+                app.lms.detail_kind = Some(kind);
                 app.lms.level = LmsLevel::Detail;
                 app.lms.detail_scroll.reset();
                 let _ = jobs.send(Job::LoadActivityDetail {
                     activity_id,
+                    kind,
                     force: false,
                 });
             }
@@ -388,26 +401,36 @@ pub(super) fn open_activity(app: &mut App, jobs: &Sender<Job>) {
     }
 }
 
-/// 作業頁：開啟目前選取作業所屬課程的作業列表（前端網址由工作執行緒組出）。
+/// 作業頁：開啟目前選取作業或測驗所屬的網頁（前端網址由工作執行緒組出）。
 fn open_homework(app: &mut App, jobs: &Sender<Job>) {
-    let homework = match app.selected_entry() {
-        Some(TaskEntry::Homework(item)) => Some((item.activity_id.clone(), item.course_id.clone())),
+    let assignment = match app.selected_entry() {
+        Some(TaskEntry::Homework(item)) => Some((
+            item.activity_id.clone(),
+            item.course_id.clone(),
+            item.kind(),
+        )),
         _ => None,
     };
     let is_task = matches!(app.selected_entry(), Some(TaskEntry::Task(_)));
-    let Some((activity_id, course_id)) = homework else {
+    let Some((activity_id, course_id, kind)) = assignment else {
         app.set_message(if is_task {
             "自定义任务没有可打开的网页"
         } else {
-            "请先选择要打开的作业"
+            "请先选择要打开的作业或测验"
         });
         return;
     };
-    app.set_message("正在打开作业网页…");
+    app.set_message(match kind {
+        HomeworkKind::Exam => "正在打开测验网页…",
+        HomeworkKind::Homework => "正在打开作业网页…",
+    });
     let _ = jobs.send(Job::OpenActivity {
         activity_id,
         course_id: Some(course_id),
-        kind: ActivityKind::Homework,
+        kind: match kind {
+            HomeworkKind::Exam => ActivityKind::Exam,
+            HomeworkKind::Homework => ActivityKind::Homework,
+        },
     });
 }
 

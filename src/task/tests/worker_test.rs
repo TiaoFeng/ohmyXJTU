@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use crate::auth::{AccountType, LoginReply, rsa};
 use crate::config::AccessPolicy;
 use crate::domain::attendance_match::LessonAttendance;
-use crate::domain::homework::HomeworkState;
+use crate::domain::homework::{ExamDetails, HomeworkKind, HomeworkState};
 use crate::domain::semester::{TermCode, TermSource};
 use crate::domain::todo::{Priority, Task};
 use crate::error::NetworkKind;
@@ -30,7 +30,7 @@ use crate::tui::text::InputLine;
 
 use super::fixtures::{
     ATTENDANCE_EXCHANGE, ATTENDANCE_POST, ATTENDANCE_TARGET, LMS_COURSES, LMS_HOME, LMS_POST,
-    TARGET_BODY, login_page, login_page_with_mfa, public_key_pem,
+    TARGET_BODY, login_page, login_page_with_mfa, public_key_pem, with_default_exams,
 };
 use super::*;
 
@@ -99,6 +99,13 @@ impl Harness {
     fn new(
         responder: impl Fn(&HttpRequest) -> AppResult<HttpResponse> + Send + Sync + 'static,
     ) -> Self {
+        Self::from_shared(Arc::new(with_default_exams(responder)), None)
+    }
+
+    /// 不補預設測驗回應的建構子：需要自行控制測驗端點回應的測試使用。
+    fn new_raw(
+        responder: impl Fn(&HttpRequest) -> AppResult<HttpResponse> + Send + Sync + 'static,
+    ) -> Self {
         Self::from_shared(Arc::new(responder), None)
     }
 
@@ -110,7 +117,7 @@ impl Harness {
         responder: impl Fn(&HttpRequest) -> AppResult<HttpResponse> + Send + Sync + 'static,
         built: Arc<AtomicUsize>,
     ) -> Self {
-        let responder: SharedResponder = Arc::new(responder);
+        let responder: SharedResponder = Arc::new(with_default_exams(responder));
         let factory_responder = Arc::clone(&responder);
         let factory: BackendFactory = Arc::new(move || {
             built.fetch_add(1, Ordering::SeqCst);
@@ -127,7 +134,7 @@ impl Harness {
         calls: Arc<AtomicUsize>,
         fail_from: usize,
     ) -> Self {
-        let responder: SharedResponder = Arc::new(responder);
+        let responder: SharedResponder = Arc::new(with_default_exams(responder));
         let factory_responder = Arc::clone(&responder);
         let factory: BackendFactory = Arc::new(move || {
             if calls.fetch_add(1, Ordering::SeqCst) >= fail_from {
@@ -2210,6 +2217,10 @@ impl FakeHomeworkSite {
                 return Ok(json(payload.clone()));
             }
         }
+        // 多數測試只關心作業：測驗一律回空清單（需要測驗的測試自行攔截）。
+        if url.contains("/api/courses/") && url.ends_with("/exams") {
+            return Ok(json(serde_json::json!({ "exams": [] })));
+        }
         for (activity_id, payload) in &self.details {
             if url.ends_with(&format!("/api/activities/{activity_id}")) {
                 return Ok(json(payload.clone()));
@@ -4238,6 +4249,7 @@ fn activity_detail_for_material_skips_submission_request() {
     harness
         .dispatch(Job::LoadActivityDetail {
             activity_id: "77".to_owned(),
+            kind: lms::ActivityKind::Homework,
             force: false,
         })
         .expect("加载详情");
@@ -4303,6 +4315,7 @@ fn forced_activity_detail_skips_the_cache() {
         harness
             .dispatch(Job::LoadActivityDetail {
                 activity_id: "77".to_owned(),
+                kind: lms::ActivityKind::Homework,
                 force,
             })
             .expect("加载活动详情");
@@ -4344,6 +4357,7 @@ fn activity_detail_for_homework_queries_submission_list() {
     harness
         .dispatch(Job::LoadActivityDetail {
             activity_id: "11".to_owned(),
+            kind: lms::ActivityKind::Homework,
             force: false,
         })
         .expect("加载详情");
@@ -4891,6 +4905,7 @@ fn only_open_activity_is_interactive() {
         },
         Job::LoadActivityDetail {
             activity_id: "1".to_owned(),
+            kind: lms::ActivityKind::Homework,
             force: false,
         },
         Job::SetHomeworkTerm {
@@ -5579,7 +5594,10 @@ fn homework_forced_refresh_refetches_details() {
 fn homework_reports_requests_and_elapsed() {
     let site = cached_homework_site();
     let system = Arc::clone(&site);
-    let mut harness = harness(move |request| system.handle(request));
+    // 這個測試比對「工作者的請求數」與站點實際收到的請求數，因此不套用預設
+    // 測驗外掛：測驗請求也要經過假站點記錄。
+    let mut harness = Harness::new_raw(move |request| system.handle(request));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
     harness.login_lms_only();
     harness.worker.config.homework_term = Some("2026-2027-1".to_owned());
 
@@ -8560,4 +8578,251 @@ fn an_unreadable_sync_file_is_reported_and_can_still_be_cleared() {
     let view = sync_state(&events).expect("应回报同步状态");
     assert!(!view.unavailable && !view.configured, "{view:?}");
     assert!(!sync_path.exists(), "清除后文件应删除");
+}
+
+/// 作業與測驗合併：測驗的狀態、作答次數與得分一併進到任務頁。
+///
+/// 三種樣本對應已交卷（1/3）、已交卷且次數用盡（3/3）與尚未開放（0/3）；
+/// 只有已交卷且分數已公布的測驗才會查成績摘要。
+#[test]
+fn homework_includes_exams_with_attempts_and_scores() {
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&urls);
+    let responder = move |request: &HttpRequest| {
+        let url = request.url.clone();
+        seen.lock().expect("lock").push(url.clone());
+        if url.ends_with("/api/my-courses") {
+            return Ok(json(serde_json::json!({ "courses": [
+                { "id": "1", "name": "编译原理", "semester": { "code": "2026-1" } },
+            ]})));
+        }
+        if url.ends_with("/user/index") {
+            return Ok(HttpResponse::new(
+                200,
+                "https://lms.xjtu.edu.cn/user/index",
+                USER_PAGE.as_bytes(),
+            ));
+        }
+        if url.ends_with("/courses/1/activities") {
+            return Ok(json(serde_json::json!({ "activities": [
+                { "id": "11", "type": "homework", "title": "作业A",
+                  "end_time": "2099-12-31 23:59:59", "submit_by_group": false },
+            ]})));
+        }
+        if url.ends_with("/courses/1/exams") {
+            return Ok(json(serde_json::json!({ "exams": [
+                { "id": "31979", "type": "exam", "title": "第 1 次测验",
+                  "start_time": "2026-10-16T10:00:00Z", "end_time": "2099-12-20T15:59:00Z",
+                  "is_started": true, "is_closed": false, "published": true,
+                  "submit_times": 3, "exam_submissions": [101],
+                  "is_announce_score_time_passed": true },
+                { "id": "32603", "type": "exam", "title": "第 2 次测验",
+                  "start_time": "2026-10-23T10:00:00Z", "end_time": "2099-12-20T15:59:00Z",
+                  "is_started": true, "is_closed": false, "published": true,
+                  "submit_times": 3, "exam_submissions": [201, 202, 203],
+                  "is_announce_score_time_passed": true },
+                { "id": "36062", "type": "exam", "title": "第 3 次测验",
+                  "start_time": "2099-12-11T10:00:00Z", "end_time": "2099-12-27T15:59:00Z",
+                  "is_started": false, "is_closed": false, "published": true,
+                  "submit_times": 3, "exam_submissions": [],
+                  "is_announce_score_time_passed": true },
+            ]})));
+        }
+        if url.ends_with("/api/activities/11") {
+            return Ok(json(serde_json::json!({ "id": "11", "type": "homework",
+                "title": "作业A", "end_time": "2099-12-31 23:59:59",
+                "submit_by_group": false, "user_submit_count": 0 })));
+        }
+        if url.contains("/submission_list") {
+            return Ok(json(serde_json::json!({ "list": [] })));
+        }
+        if url.ends_with("/api/exams/31979/submissions") {
+            return Ok(json(serde_json::json!({
+                "exam_score": 100.0,
+                "submissions": [{ "submitted_at": "2026-11-01T10:00:00Z" }]
+            })));
+        }
+        if url.ends_with("/api/exams/32603/submissions") {
+            return Ok(json(serde_json::json!({
+                "exam_score": 94.0,
+                "submissions": [{ "submitted_at": "2026-11-02T10:00:00Z" }]
+            })));
+        }
+        panic!("未预期的请求：{url}");
+    };
+
+    let mut harness = Harness::new_raw(responder);
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    harness.login_lms_only();
+    harness.worker.config.homework_term = Some("2026-2027-1".to_owned());
+
+    harness
+        .dispatch(Job::LoadHomework { force: false })
+        .expect("作业与测验加载应当成功");
+
+    let updates = homework_updates(&mut harness);
+    let last = updates.last().expect("最终更新");
+    assert_eq!(last.items.len(), 4, "一项作业与三项测验：{:#?}", last.items);
+
+    let find = |id: &str| {
+        last.items
+            .iter()
+            .find(|item| item.activity_id == id)
+            .unwrap_or_else(|| panic!("缺少 {id}：{:#?}", last.items))
+    };
+
+    let first = find("31979");
+    assert_eq!(first.kind(), HomeworkKind::Exam);
+    assert_eq!(first.state, HomeworkState::Completed);
+    assert_eq!(
+        first.details.exam.as_ref().map(ExamDetails::attempts_label),
+        Some("1/3".to_owned())
+    );
+    assert_eq!(first.details.score, Some(100.0), "已公布的分數應帶入");
+
+    let exhausted = find("32603");
+    assert_eq!(exhausted.state, HomeworkState::Completed);
+    assert_eq!(
+        exhausted
+            .details
+            .exam
+            .as_ref()
+            .map(ExamDetails::attempts_label),
+        Some("3/3".to_owned())
+    );
+    assert_eq!(exhausted.details.score, Some(94.0));
+
+    let upcoming = find("36062");
+    assert_eq!(upcoming.state, HomeworkState::Upcoming);
+    assert_eq!(upcoming.state_label(), "未开放");
+    assert_eq!(upcoming.details.score, None);
+
+    assert_eq!(find("11").kind(), HomeworkKind::Homework);
+
+    let seen = urls.lock().expect("lock").clone();
+    let submissions = |id: &str| {
+        seen.iter()
+            .filter(|url| url.ends_with(&format!("/api/exams/{id}/submissions")))
+            .count()
+    };
+    assert_eq!(
+        submissions("31979"),
+        1,
+        "已交卷的測驗應查一次成績：{seen:?}"
+    );
+    assert_eq!(submissions("32603"), 1, "次數用盡的測驗仍應顯示分數");
+    assert_eq!(submissions("36062"), 0, "未交卷的測驗不必查成績");
+}
+
+/// 已交次數讀不到時不得猜成零次：狀態保持「待核实」並附上原因。
+#[test]
+fn exam_without_attempt_count_stays_unknown_with_reason() {
+    let responder = |request: &HttpRequest| {
+        let url = &request.url;
+        if url.ends_with("/api/my-courses") {
+            return Ok(json(serde_json::json!({ "courses": [
+                { "id": "1", "name": "编译原理", "semester": { "code": "2026-1" } },
+            ]})));
+        }
+        if url.ends_with("/courses/1/activities") {
+            return Ok(json(serde_json::json!({ "activities": [] })));
+        }
+        if url.ends_with("/courses/1/exams") {
+            return Ok(json(serde_json::json!({ "exams": [
+                { "id": "1", "type": "exam", "title": "次数缺失",
+                  "end_time": "2099-12-20T15:59:00Z", "submit_times": 3 },
+            ]})));
+        }
+        panic!("未预期的请求：{url}");
+    };
+    let mut harness = Harness::new_raw(responder);
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    harness.login_lms_only();
+    harness.worker.config.homework_term = Some("2026-2027-1".to_owned());
+
+    harness
+        .dispatch(Job::LoadHomework { force: false })
+        .expect("加载");
+
+    let updates = homework_updates(&mut harness);
+    let last = updates.last().expect("最终更新");
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(last.items[0].state, HomeworkState::Unknown);
+    assert!(
+        last.items[0]
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("答题次数")),
+        "应说明无法确认的原因：{:?}",
+        last.items[0].note
+    );
+}
+
+/// 思源學堂活動頁把同門課程的測驗合併進來，並以「测验」分組呈現。
+#[test]
+fn activities_page_merges_course_exams() {
+    let responder = |request: &HttpRequest| {
+        let url = &request.url;
+        if url.ends_with("/courses/1/activities") {
+            return Ok(json(serde_json::json!({ "activities": [
+                { "id": "11", "type": "homework", "title": "作业A" },
+            ]})));
+        }
+        if url.ends_with("/courses/1/exams") {
+            return Ok(json(serde_json::json!({ "exams": [
+                { "id": "21", "type": "exam", "title": "测验A",
+                  "submit_times": 3, "exam_submissions": [1] },
+            ]})));
+        }
+        panic!("未预期的请求：{url}");
+    };
+    let mut harness = Harness::new_raw(responder);
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    harness.login_lms_only();
+
+    harness
+        .dispatch(Job::LoadActivities {
+            course_id: "1".to_owned(),
+            force: false,
+        })
+        .expect("加载课程内容");
+
+    let events = harness.drain_events();
+    let activities = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Activities { activities, .. } => Some(activities.clone()),
+            _ => None,
+        })
+        .expect("应回报活动列表");
+    assert_eq!(activities.len(), 2);
+    assert!(activities.iter().any(|item| item.id == "21"
+        && item.kind() == lms::ActivityKind::Exam
+        && item.attempts_used() == Some(1)));
+}
+
+/// 測驗的開啟網址以實際抓包確認的前端路由為準。
+#[test]
+fn opening_an_exam_uses_the_course_exam_route() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    harness.login_lms_only();
+
+    harness
+        .dispatch(Job::OpenActivity {
+            activity_id: "31979".to_owned(),
+            course_id: Some("34883".to_owned()),
+            kind: lms::ActivityKind::Exam,
+        })
+        .expect("打开测验");
+
+    let events = harness.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::OpenUrl(url)
+                if url == "https://lms.xjtu.edu.cn/course/34883/learning-activity#/exam/31979"
+        )),
+        "应开启测验页面：{events:?}"
+    );
 }

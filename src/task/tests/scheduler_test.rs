@@ -19,7 +19,9 @@ use crate::session::AccessMode;
 use crate::sites::attendance::{self, AttendanceSite};
 use crate::sites::lms::{self, ActivityKind, LmsSite};
 
-use super::fixtures::{LMS_POST, login_page, login_page_with_mfa, public_key_pem};
+use super::fixtures::{
+    LMS_POST, login_page, login_page_with_mfa, public_key_pem, with_default_exams,
+};
 use super::*;
 
 /// 事件等待時限。
@@ -59,7 +61,7 @@ impl ThreadWorker {
             ..Config::default()
         };
 
-        let client = Arc::new(FakeClient::with_responder(responder));
+        let client = Arc::new(FakeClient::with_responder(with_default_exams(responder)));
         let direct: Arc<dyn HttpClient> = Arc::clone(&client) as Arc<dyn HttpClient>;
         let webvpn: Arc<dyn HttpClient> = client as Arc<dyn HttpClient>;
         let mut session = SessionManager::with_clients(&config, direct, webvpn);

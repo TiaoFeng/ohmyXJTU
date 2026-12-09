@@ -73,15 +73,15 @@ fn description_hint(content: &ActivityContent) -> Option<String> {
     ))
 }
 
-/// 說明區塊的標題：作業為「作业描述」，其他活動為「内容」。
+/// 說明區塊的標題：作業為「作业描述」，測驗為「测验说明」，其他活動為「内容」。
 ///
 /// 由 [`push_description`] 依活動類型推導，呼叫端不必自行挑選文案，也就不會出現
 /// 「類型是資料、標題卻寫作业描述」這種不一致。
 fn description_label(kind: ActivityKind) -> &'static str {
-    if kind == ActivityKind::Homework {
-        "作业描述："
-    } else {
-        "内容："
+    match kind {
+        ActivityKind::Homework => "作业描述：",
+        ActivityKind::Exam => "测验说明：",
+        _ => "内容：",
     }
 }
 
@@ -343,6 +343,16 @@ fn deadline_list_label(value: Option<&str>, compact: bool) -> String {
             .to_string()
         },
     )
+}
+
+/// 分數的顯示文字：最多一位小數，整數不帶小數點。
+pub(super) fn score_label(score: f64) -> String {
+    let rounded = (score * 10.0).round() / 10.0;
+    if rounded.fract() == 0.0 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{rounded}")
+    }
 }
 
 /// 提交記錄時間：解析後統一以校園時區（+08:00）顯示，解析失敗時回退原始字串。

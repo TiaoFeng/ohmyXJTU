@@ -37,6 +37,117 @@ fn course_homework_url_rejects_unsafe_identifiers() {
 }
 
 #[test]
+fn course_exam_url_uses_the_verified_hash_route() {
+    assert_eq!(
+        course_exam_url("34883", "31979").as_deref(),
+        Some("https://lms.xjtu.edu.cn/course/34883/learning-activity#/exam/31979")
+    );
+    // 兩側識別碼都必須是 URL 安全字元。
+    for (course_id, exam_id) in [
+        ("", "1"),
+        ("1", ""),
+        ("1/2", "3"),
+        ("1", "3#4"),
+        ("1", "../3"),
+        ("１", "3"),
+    ] {
+        assert_eq!(
+            course_exam_url(course_id, exam_id),
+            None,
+            "识别码 {course_id:?}/{exam_id:?} 不应被拼接进网址"
+        );
+    }
+}
+
+#[test]
+fn parses_exam_lists_and_attempt_counts() {
+    let value = json!({ "exams": [
+        {
+            "id": 31979,
+            "course_id": "34883",
+            "type": "exam",
+            "title": "第 1 次测验",
+            "start_time": "2026-10-16T10:00:00Z",
+            "end_time": "2026-12-20T15:59:00Z",
+            "is_started": true,
+            "is_closed": false,
+            "published": true,
+            "submit_times": 3,
+            "exam_submissions": [101],
+            "limit_time": 60,
+            "is_announce_score_time_passed": true,
+            "submit_by_group": false,
+            "data": { "description": "<p>闭卷</p>" }
+        },
+        {
+            "id": "36062",
+            "type": "exam",
+            "title": "第 2 次测验",
+            "submit_times": "3",
+            "exam_submissions": [],
+            "is_started": false
+        },
+        // 缺少已交次数字段：無法確認，不得當成零次。
+        { "id": 1, "type": "exam", "title": "无次数" }
+    ]});
+    let response = HttpResponse::new(
+        200,
+        "https://lms.xjtu.edu.cn/api/courses/34883/exams",
+        serde_json::to_vec(&value).expect("序列化"),
+    );
+    let (exams, skipped) = LmsApi::parse_course_exams(&response).expect("解析测验列表");
+    assert_eq!(skipped, 0);
+    assert_eq!(exams.len(), 3);
+    assert_eq!(exams[0].kind(), ActivityKind::Exam);
+    assert_eq!(exams[0].attempts_used(), Some(1));
+    assert_eq!(exams[0].attempts_max(), Some(3));
+    assert_eq!(
+        exams[0].body().and_then(|body| body.text),
+        Some("闭卷".to_owned())
+    );
+    assert_eq!(exams[1].attempts_used(), Some(0), "空陣列是確實零次");
+    assert_eq!(exams[1].attempts_max(), Some(3), "次数接受数字字符串");
+    assert_eq!(exams[2].attempts_used(), None, "缺欄位是無法確認");
+}
+
+#[test]
+fn parses_exam_summaries_with_scores_and_latest_submission() {
+    let value = json!({
+        "exam_score": 88.5,
+        "exam_final_score": 95,
+        "submissions": [
+            { "submitted_at": "2026-11-01T10:00:00Z", "score": "88.0" },
+            { "submitted_at": "2026-11-03T10:00:00Z", "created_at": "2026-11-03T09:00:00Z" },
+            { "submitted_at": "2026-11-02T10:00:00Z" }
+        ]
+    });
+    let response = HttpResponse::new(
+        200,
+        "https://lms.xjtu.edu.cn/api/exams/31979/submissions",
+        serde_json::to_vec(&value).expect("序列化"),
+    );
+    let summary = LmsApi::parse_exam_summary(&response).expect("解析成绩摘要");
+    assert_eq!(summary.score, Some(95.0), "教师最终分优先");
+    assert_eq!(
+        summary.latest_submitted_at.as_deref(),
+        Some("2026-11-03T10:00:00Z"),
+        "取最近一次交卷时间"
+    );
+    assert_eq!(summary.skipped, 0);
+
+    // 沒有最終分數時改用匯總分數；字串形式的數字也要讀得出來。
+    let value = json!({ "exam_score": "72.5", "exam_final_score": null, "submissions": [] });
+    let response = HttpResponse::new(
+        200,
+        "https://lms.xjtu.edu.cn/api/exams/1/submissions",
+        serde_json::to_vec(&value).expect("序列化"),
+    );
+    let summary = LmsApi::parse_exam_summary(&response).expect("解析成绩摘要");
+    assert_eq!(summary.score, Some(72.5));
+    assert_eq!(summary.latest_submitted_at, None);
+}
+
+#[test]
 fn safe_identifier_accepts_only_url_safe_tokens() {
     assert_eq!(safe_identifier(" 42 "), Some("42"), "前后空白应去除");
     assert_eq!(safe_identifier("abc-DEF_09"), Some("abc-DEF_09"));

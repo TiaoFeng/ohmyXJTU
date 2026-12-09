@@ -63,6 +63,31 @@ pub struct FlowData {
     pub total: u64,
 }
 
+/// 線上測驗詳情的顯示資料。
+///
+/// 與作業的提交記錄分開：測驗沒有附件與版本概念，只關心開放時間、作答次數與
+/// 得分。`score` 與 `latest_submitted_at` 來自各次答卷的匯總，`score_announced`
+/// 為假時介面不得顯示分數。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExamDetailView {
+    /// 開始時間（原始字串）。
+    pub start_time: Option<String>,
+    /// 已交次數；`None` 代表無法確認。
+    pub attempts_used: Option<u32>,
+    /// 允許的交卷次數；`None` 代表無法確認。
+    pub attempts_max: Option<u32>,
+    /// 限時（分鐘）。
+    pub limit_minutes: Option<u64>,
+    /// 分數。
+    pub score: Option<f64>,
+    /// 分數是否已公布。
+    pub score_announced: Option<bool>,
+    /// 是否已關閉。
+    pub closed: Option<bool>,
+    /// 最近一次交卷時間（原始字串）。
+    pub latest_submitted_at: Option<String>,
+}
+
 /// 活動詳情檢視資料。
 #[derive(Debug, Clone, Default)]
 pub struct ActivityDetailView {
@@ -83,6 +108,8 @@ pub struct ActivityDetailView {
     /// 保留整個列表而不只是記錄本身：`skipped` 區分「真的沒有提交」與
     /// 「有記錄但讀不出來」，介面才不會把後者說成「視為未提交」。
     pub submissions: Option<LmsSubmissionList>,
+    /// 線上測驗的補充資料；僅 [`ActivityKind::Exam`] 有值。
+    pub exam: Option<ExamDetailView>,
     /// 補充說明（例如無法確認提交狀態的原因）。
     pub note: Option<String>,
 }

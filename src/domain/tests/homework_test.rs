@@ -329,6 +329,7 @@ fn aggregate_carries_submission_details() {
         score: Some(95.5),
         make_up: MakeUpStatus::Closed,
         make_up_deadline: None,
+        exam: None,
     };
     let result = aggregate(&[item], now());
     assert_eq!(result[0].details.score, Some(95.5));
@@ -379,4 +380,134 @@ fn grading_takes_priority_over_submission_state() {
         judge(Some(1), Some("2026-09-26T23:59:00+08:00"), &late, now()),
         HomeworkState::LateSubmitted
     );
+}
+
+// ── 線上測驗 ────────────────────────────────────────
+
+/// 測驗事實：全部由呼叫端指定，未指定的欄位維持「無法確認」。
+fn exam(attempts_used: Option<u32>, attempts_max: Option<u32>) -> ExamDetails {
+    ExamDetails {
+        attempts_used,
+        attempts_max,
+        ..ExamDetails::default()
+    }
+}
+
+/// 已交卷的測驗一律「已完成」：次數是否用盡交給尾欄的 `3/3` 呈現。
+#[test]
+fn answered_exam_is_completed_even_after_using_every_attempt() {
+    for used in [1, 2, 3] {
+        let state = judge_exam(
+            &exam(Some(used), Some(3)),
+            Some("2026-10-01T23:59:00+08:00"),
+            now(),
+        );
+        assert_eq!(state, HomeworkState::Completed, "已交 {used} 次");
+        assert_eq!(state.group(), HomeworkGroup::Completed);
+    }
+    // 過了截止時間仍算已完成：已交卷是既成事實。
+    assert_eq!(
+        judge_exam(
+            &exam(Some(1), Some(3)),
+            Some("2026-09-01T00:00:00+08:00"),
+            now()
+        ),
+        HomeworkState::Completed
+    );
+}
+
+/// 未交卷的測驗：未到開始時間「未开放」、開放中「待作答」、已截止「逾期」。
+#[test]
+fn unanswered_exam_distinguishes_upcoming_pending_and_overdue() {
+    let upcoming = ExamDetails {
+        is_started: Some(false),
+        ..exam(Some(0), Some(3))
+    };
+    assert_eq!(
+        judge_exam(&upcoming, Some("2026-10-20T23:59:00+08:00"), now()),
+        HomeworkState::Upcoming
+    );
+    assert_eq!(HomeworkState::Upcoming.group(), HomeworkGroup::Unfinished);
+
+    let open = ExamDetails {
+        is_started: Some(true),
+        ..exam(Some(0), Some(3))
+    };
+    assert_eq!(
+        judge_exam(&open, Some("2026-10-20T23:59:00+08:00"), now()),
+        HomeworkState::Pending
+    );
+
+    assert_eq!(
+        judge_exam(&open, Some("2026-09-01T00:00:00+08:00"), now()),
+        HomeworkState::Overdue
+    );
+    // 教師提前關閉（截止時間還沒到）同樣視為逾期。
+    let closed = ExamDetails {
+        is_started: Some(true),
+        is_closed: Some(true),
+        ..exam(Some(0), Some(3))
+    };
+    assert_eq!(
+        judge_exam(&closed, Some("2026-10-20T23:59:00+08:00"), now()),
+        HomeworkState::Overdue
+    );
+}
+
+/// 缺少 `is_started` 時以開始時間判斷；缺少已交次數時一律「待核实」。
+#[test]
+fn exam_falls_back_to_start_time_and_treats_missing_attempts_as_unknown() {
+    let future = ExamDetails {
+        start_time: Some("2026-10-01T08:00:00+08:00".to_owned()),
+        ..exam(Some(0), Some(3))
+    };
+    assert_eq!(
+        judge_exam(&future, Some("2026-10-20T23:59:00+08:00"), now()),
+        HomeworkState::Upcoming
+    );
+
+    let unknown = judge_exam(&exam(None, Some(3)), None, now());
+    assert_eq!(unknown, HomeworkState::Unknown);
+    assert_eq!(unknown.group(), HomeworkGroup::Unknown);
+}
+
+/// 測驗的狀態標籤：未作答是「待作答」，與作業的「待提交」區分。
+#[test]
+fn exam_pending_uses_a_distinct_label() {
+    let now = now();
+    let input = HomeworkInput {
+        title: "第 1 次测验".to_owned(),
+        submission_count: Some(0),
+        details: SubmissionDetails {
+            exam: Some(ExamDetails {
+                is_started: Some(true),
+                ..exam(Some(0), Some(3))
+            }),
+            ..SubmissionDetails::default()
+        },
+        ..input("第 1 次测验", Some("2026-10-20T23:59:00+08:00"), Some(0))
+    };
+    let items = aggregate(&[input], now);
+    assert_eq!(items[0].kind(), HomeworkKind::Exam);
+    assert_eq!(items[0].state, HomeworkState::Pending);
+    assert_eq!(items[0].state_label(), "待作答");
+    assert_eq!(
+        items[0]
+            .details
+            .exam
+            .as_ref()
+            .map(ExamDetails::attempts_label),
+        Some("0/3".to_owned())
+    );
+}
+
+/// 剩餘次數：已交與上限都已知才計算，用盡時為 0。
+#[test]
+fn exam_attempts_left_and_label() {
+    assert_eq!(exam(Some(1), Some(3)).attempts_left(), Some(2));
+    assert_eq!(exam(Some(3), Some(3)).attempts_left(), Some(0));
+    assert_eq!(exam(Some(5), Some(3)).attempts_left(), Some(0));
+    assert_eq!(exam(Some(1), None).attempts_left(), None);
+    assert_eq!(exam(Some(1), None).attempts_label(), "1/?");
+    assert_eq!(exam(None, Some(3)).attempts_label(), "?/3");
 }

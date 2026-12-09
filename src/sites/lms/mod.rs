@@ -3,6 +3,11 @@
 //! 端點對應參考實作 `ref/lms/lms.py`：課程清單為 `POST /api/my-courses`，
 //! 課程活動為 `GET /api/courses/{id}/activities`，活動詳情為
 //! `GET /api/activities/{id}`（作業會附帶提交記錄）。
+//!
+//! 線上測驗自成兩個端點：`GET /api/courses/{id}/exams`（清單，含已交次數）與
+//! `GET /api/exams/{id}`（詳情），成績摘要另為
+//! `GET /api/exams/{id}/submissions`。測驗與活動的欄位形態相近，因此清單一律
+//! 解析成 [`LmsActivity`]，由 [`ActivityKind::Exam`] 區分類型。
 
 mod html;
 mod js_object;
@@ -10,7 +15,8 @@ pub mod models;
 
 pub use models::{
     ActivityContent, ActivityKind, BODY_FIELD_TYPE_NOTE, BODY_NOT_OBJECT_NOTE, LmsActivity,
-    LmsCourse, LmsMakeUpRecord, LmsSubmission, LmsSubmissionList, LmsUpload, TOP_LEVEL_BODY_NOTE,
+    LmsCourse, LmsExamSummary, LmsMakeUpRecord, LmsSubmission, LmsSubmissionList, LmsUpload,
+    TOP_LEVEL_BODY_NOTE,
 };
 
 use serde::de::DeserializeOwned;
@@ -45,6 +51,21 @@ pub const POLICY: SitePolicy = SitePolicy {
 pub fn course_homework_url(course_id: &str) -> Option<String> {
     let course_id = safe_identifier(course_id)?;
     Some(format!("{BASE_URL}/course/{course_id}/homework"))
+}
+
+/// 線上測驗的前端網址（`o` 開啟測驗用）。
+///
+/// 路由形態 `/course/<課程識別碼>/learning-activity#/exam/<測驗識別碼>` 由實際
+/// 抓包核實（測驗詳情頁的位址列），與作業路徑刻意不帶 hash 的決定不同：這裡的
+/// hash 是前端路由的一部分，拿掉反而進不到測驗頁。
+///
+/// 兩個識別碼僅接受 URL 安全字元；無法安全拼接時回傳 `None`。
+pub fn course_exam_url(course_id: &str, exam_id: &str) -> Option<String> {
+    let course_id = safe_identifier(course_id)?;
+    let exam_id = safe_identifier(exam_id)?;
+    Some(format!(
+        "{BASE_URL}/course/{course_id}/learning-activity#/exam/{exam_id}"
+    ))
 }
 
 /// 伺服器提供的識別碼是否可安全拼接進 API／前端路徑。
@@ -246,6 +267,71 @@ impl<'a> LmsApi<'a> {
         response: &HttpResponse,
     ) -> AppResult<(Vec<LmsActivity>, usize)> {
         parse_json_list(response, "查询课程活动", "activities")
+    }
+
+    /// 課程測驗列表（附帶被跳過的項目數）。
+    ///
+    /// 測驗與活動是兩個端點，但回傳項目的欄位形態相近：這裡一律解析成
+    /// [`LmsActivity`]，交由呼叫端依 [`ActivityKind::Exam`] 處理。
+    pub fn course_exams(&mut self, course_id: &str) -> AppResult<(Vec<LmsActivity>, usize)> {
+        let request = Self::course_exams_request(course_id)?;
+        let response = self.session.send(SiteKind::Lms, request)?;
+        Self::parse_course_exams(&response)
+    }
+
+    /// 課程測驗列表的請求（供批次抓取使用）。
+    pub fn course_exams_request(course_id: &str) -> AppResult<HttpRequest> {
+        let course_id = checked_id(course_id, "课程识别码不符合预期格式")?;
+        Ok(HttpRequest::get(format!(
+            "{BASE_URL}/api/courses/{course_id}/exams"
+        )))
+    }
+
+    /// 解析課程測驗列表的回應。
+    pub fn parse_course_exams(response: &HttpResponse) -> AppResult<(Vec<LmsActivity>, usize)> {
+        parse_json_list(response, "查询课程测验", "exams")
+    }
+
+    /// 測驗成績摘要（分數與最近交卷時間）。
+    pub fn exam_summary(&mut self, exam_id: &str) -> AppResult<LmsExamSummary> {
+        let request = Self::exam_summary_request(exam_id)?;
+        let response = self.session.send(SiteKind::Lms, request)?;
+        Self::parse_exam_summary(&response)
+    }
+
+    /// 測驗成績摘要的請求。
+    pub fn exam_summary_request(exam_id: &str) -> AppResult<HttpRequest> {
+        let exam_id = checked_id(exam_id, "测验识别码不符合预期格式")?;
+        Ok(HttpRequest::get(format!(
+            "{BASE_URL}/api/exams/{exam_id}/submissions"
+        )))
+    }
+
+    /// 解析測驗成績摘要的回應。
+    pub fn parse_exam_summary(response: &HttpResponse) -> AppResult<LmsExamSummary> {
+        let value: Value = parse_json(response, "查询测验成绩")?;
+        Ok(LmsExamSummary::from_response(&value))
+    }
+
+    /// 測驗詳情（`/api/exams/{id}`）。
+    ///
+    /// 回應是測驗清單項目的超集，同樣以 [`LmsActivity`] 表示；`submitted_times`
+    /// 是詳情才有的已交次數。
+    pub fn fetch_exam_detail(&mut self, exam_id: &str) -> AppResult<LmsActivity> {
+        let request = Self::exam_detail_request(exam_id)?;
+        let response = self.session.send(SiteKind::Lms, request)?;
+        Self::parse_exam_detail(&response)
+    }
+
+    /// 測驗詳情的請求。
+    pub fn exam_detail_request(exam_id: &str) -> AppResult<HttpRequest> {
+        let exam_id = checked_id(exam_id, "测验识别码不符合预期格式")?;
+        Ok(HttpRequest::get(format!("{BASE_URL}/api/exams/{exam_id}")))
+    }
+
+    /// 解析測驗詳情的回應。
+    pub fn parse_exam_detail(response: &HttpResponse) -> AppResult<LmsActivity> {
+        parse_json(response, "查询测验详情")
     }
 
     /// 以既有詳情組出活動詳情（作業會一併抓取提交記錄）。

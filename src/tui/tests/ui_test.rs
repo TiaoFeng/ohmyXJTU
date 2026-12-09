@@ -13,7 +13,8 @@ use ratatui::style::{Color, Modifier};
 use crate::config::AccessPolicy;
 use crate::domain::attendance_match::LessonAttendance;
 use crate::domain::homework::{
-    HomeworkGroup, HomeworkInput, HomeworkItem, MakeUpStatus, SubmissionDetails, aggregate,
+    ExamDetails, HomeworkGroup, HomeworkInput, HomeworkItem, MakeUpStatus, SubmissionDetails,
+    aggregate,
 };
 use crate::domain::semester::TermCode;
 use crate::domain::todo::{Priority, SortMode, Task};
@@ -564,6 +565,7 @@ fn lms_activity(id: &str, kind: &str, end: Option<&str>) -> LmsActivity {
         uploads: Vec::new(),
         user_submit_count: None,
         published: None,
+        ..LmsActivity::default()
     }
 }
 
@@ -613,6 +615,7 @@ fn activity_detail_hides_submission_section_for_non_homework() {
         submit_by_group: Some(false),
         submissions: None,
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -636,6 +639,7 @@ fn activity_detail_hides_submission_section_for_non_homework() {
         submit_by_group: Some(false),
         submissions: None,
         note: None,
+        ..ActivityDetailView::default()
     });
     let terminal = draw(WIDTH, HEIGHT, |frame| {
         crate::tui::views::draw(frame, &mut app)
@@ -671,6 +675,7 @@ fn activity_detail_converts_submission_times_to_school_time() {
         submit_by_group: Some(false),
         submissions: Some(list),
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -1990,6 +1995,7 @@ fn activity_detail_counts_effective_submissions_consistently() {
         submit_by_group: Some(false),
         submissions: Some(list),
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -2030,6 +2036,7 @@ fn activity_detail_reports_no_effective_submissions() {
         submit_by_group: Some(false),
         submissions: Some(list),
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -2071,6 +2078,7 @@ fn activity_detail_shows_scores_without_json_quotes() {
         submit_by_group: Some(false),
         submissions: Some(list),
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -2106,6 +2114,7 @@ fn activity_detail_reports_unreadable_submissions() {
             skipped: 2,
         }),
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -2133,6 +2142,7 @@ fn activity_detail_reports_unreadable_submissions() {
         submit_by_group: Some(false),
         submissions: Some(LmsSubmissionList { skipped: 1, ..list }),
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -2692,6 +2702,7 @@ fn activity_detail_shows_description_and_scrolls() {
         submit_by_group: Some(false),
         submissions: None,
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -2736,6 +2747,7 @@ fn activity_detail_labels_description_by_kind() {
         submit_by_group: None,
         submissions: None,
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -3024,6 +3036,7 @@ fn activity_detail_reports_unreadable_description() {
         submit_by_group: Some(false),
         submissions: None,
         note: None,
+        ..ActivityDetailView::default()
     });
 
     let terminal = draw(WIDTH, HEIGHT, |frame| {
@@ -3897,4 +3910,106 @@ fn sync_import_screen_shows_the_form_and_colours_the_message() {
         colors.contains(&THEME.yellow),
         "确认提示应为警告色：{colors:?}"
     );
+}
+
+/// 測驗列：狀態沿用「已完成」，尾欄顯示作答次數；詳情顯示次數與得分。
+#[test]
+fn draws_exam_rows_with_attempts_and_score() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00+08:00").expect("固定时间");
+    let input = HomeworkInput {
+        submission_count: Some(1),
+        details: SubmissionDetails {
+            score: Some(100.0),
+            exam: Some(ExamDetails {
+                start_time: Some("2026-10-16T10:00:00Z".to_owned()),
+                attempts_used: Some(1),
+                attempts_max: Some(3),
+                is_started: Some(true),
+                limit_minutes: Some(60),
+                score_announced: Some(true),
+                ..ExamDetails::default()
+            }),
+            ..SubmissionDetails::default()
+        },
+        ..homework_input("第 1 次测验", "2026-12-20 23:59:59", 1)
+    };
+    let items = aggregate(&[input], now);
+
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Homework;
+    app.homework_group = HomeworkGroup::Completed;
+    app.homework = Page::Ready(homework_data(items, None));
+    app.homework_detail = true;
+
+    let terminal = draw(WIDTH, 40, |frame| crate::tui::views::draw(frame, &mut app));
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("第 1 次测验"), "{text}");
+    assert!(text.contains("已完成"), "{text}");
+    assert!(text.contains("1/3"), "尾栏应显示作答次数：\n{text}");
+    assert!(text.contains("答题次数：1/3（还可作答 2 次）"), "{text}");
+    assert!(text.contains("得分：100 分"), "{text}");
+    assert!(text.contains("限时 60 分钟"), "{text}");
+}
+
+/// 未開放的測驗在任務頁顯示「未开放」，不會被誤認為待提交。
+#[test]
+fn draws_upcoming_exam_with_its_own_state_label() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00+08:00").expect("固定时间");
+    let input = HomeworkInput {
+        submission_count: Some(0),
+        details: SubmissionDetails {
+            exam: Some(ExamDetails {
+                start_time: Some("2026-12-11T10:00:00Z".to_owned()),
+                attempts_used: Some(0),
+                attempts_max: Some(3),
+                is_started: Some(false),
+                ..ExamDetails::default()
+            }),
+            ..SubmissionDetails::default()
+        },
+        ..homework_input("第 3 次测验", "2026-12-27 23:59:59", 0)
+    };
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Homework;
+    app.homework = Page::Ready(homework_data(aggregate(&[input], now), None));
+
+    let terminal = draw(WIDTH, HEIGHT, |frame| {
+        crate::tui::views::draw(frame, &mut app)
+    });
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("未开放"), "{text}");
+    assert!(text.contains("0/3"), "{text}");
+    assert!(
+        !text.contains("待提交"),
+        "測驗不該顯示作業的待提交：\n{text}"
+    );
+}
+
+/// 思源學堂活動頁的測驗分組：類型欄為「测验」、尾欄為作答次數。
+#[test]
+fn draws_exam_group_on_the_lms_page() {
+    let mut app = App::new(AccessPolicy::Auto);
+    app.set_screen(Screen::Main);
+    app.nav = NavItem::Lms;
+    app.lms.level = LmsLevel::Activities;
+    app.lms.activity_group = crate::domain::activity::ActivityGroup::Exam;
+    app.lms.activities = Page::Ready(vec![LmsActivity {
+        id: "21".to_owned(),
+        kind: "exam".to_owned(),
+        title: Some("第 1 次测验".to_owned()),
+        end_time: Some("2026-12-20T15:59:00Z".to_owned()),
+        submit_times: Some(3),
+        exam_submissions: Some(1),
+        ..LmsActivity::default()
+    }]);
+
+    let terminal = draw(WIDTH, HEIGHT, |frame| {
+        crate::tui::views::draw(frame, &mut app)
+    });
+    let text = screen_text(terminal.backend());
+    assert!(text.contains("测验 1"), "分组计数应包含测验：\n{text}");
+    assert!(text.contains("第 1 次测验"), "{text}");
+    assert!(text.contains("1/3"), "{text}");
 }

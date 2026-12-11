@@ -53,12 +53,18 @@ pub(crate) fn plan(local_changed: bool, remote_changed: bool) -> Plan {
 /// 「遠端不存在」需要獨立回報，因為上傳的前置條件取決於它：遠端**確認不存在**
 /// 時應帶 `If-None-Match: *`（避免與其他裝置的首次建立互撞），而「遠端存在但
 /// 沒有 `ETag`」只能無條件覆寫。這個區別在只看 [`Plan::Push`] 時會遺失。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Evaluation {
     /// 三方比對後的計畫。
     pub plan: Plan,
     /// 遠端是否確實不存在（`HEAD` 回 `404`／`409`／`410`）。
     pub remote_absent: bool,
+    /// 診斷用：本機檔案相對上次同步記錄是否已變更。
+    pub local_changed: bool,
+    /// 診斷用：遠端相對上次同步記錄是否已變更。
+    pub remote_changed: bool,
+    /// 診斷用：遠端目前的版本識別（`ETag`，否則 `Last-Modified`）。
+    pub remote_version: Option<String>,
 }
 
 impl Evaluation {
@@ -145,6 +151,9 @@ pub(crate) fn evaluate(
     Ok(Evaluation {
         plan,
         remote_absent: !remote.exists,
+        local_changed,
+        remote_changed,
+        remote_version: remote_version(&remote).map(str::to_owned),
     })
 }
 

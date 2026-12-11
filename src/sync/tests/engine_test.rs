@@ -382,6 +382,24 @@ fn evaluate_reports_conflict_when_both_changed() {
     );
 }
 
+/// 診斷欄位要如實反映兩邊的變更狀態，日誌才可信。
+#[test]
+fn evaluate_reports_the_diagnostic_inputs() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tasks.vault");
+    std::fs::write(&path, b"newer").unwrap();
+    let record = FileRecord {
+        version: Some("v1".to_owned()),
+        etag: None,
+        hash: Some(fingerprint(b"older")),
+    };
+    let (_client, dav) = dav(vec![response(200, &[("ETag", "v2")], b"")]);
+    let evaluation = evaluate(&dav, SyncFile::Tasks, &path, &record).unwrap();
+    assert!(evaluation.local_changed, "本机内容与记录不符应为已变更");
+    assert!(evaluation.remote_changed, "远端版本与记录不符应为已变更");
+    assert_eq!(evaluation.remote_version.as_deref(), Some("v2"));
+}
+
 /// 遠端確認不存在時的 Push 要帶「必須不存在」條件；遠端存在則沿用上次 ETag。
 #[test]
 fn evaluate_prefers_must_not_exist_only_when_the_remote_is_absent() {

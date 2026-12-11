@@ -11,7 +11,7 @@
 //! 檔案無法讀取時的行為與任務檔一致：不覆寫、不清空，標記本會話不可用，之後
 //! 的寫入一律拒絕並回報原因。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -249,6 +249,11 @@ impl SyncStore {
     /// 目前連線設定。
     pub(crate) fn config(&self) -> Option<&SyncConfig> {
         self.content.config.as_ref()
+    }
+
+    /// 設定檔路徑（診斷日誌據此放在同一目錄）。
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// 本會話無法使用存儲時的原因（設定檔讀不開）；可用時回 `None`。

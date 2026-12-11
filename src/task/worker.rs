@@ -60,6 +60,7 @@ mod homework;
 mod login;
 mod preload;
 mod sync;
+mod sync_debug;
 mod timing;
 
 use cache::{LmsCache, ScheduleCache};

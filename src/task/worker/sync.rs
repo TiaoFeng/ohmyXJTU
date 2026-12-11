@@ -12,7 +12,7 @@ use crate::sync::engine::{self, Plan};
 use crate::sync::webdav::{Precondition, WebDav};
 use crate::task::protocol::{Event, SyncStateView};
 
-use super::Worker;
+use super::{Worker, sync_debug};
 
 /// 導入時暫存的設定與記錄：解鎖後才寫得進 `sync.vault`。
 pub(super) struct PendingSync {
@@ -52,6 +52,39 @@ impl Worker {
         if self.sync.config().is_some() || self.sync.unavailable_reason().is_some() {
             self.emit_sync_state();
         }
+        self.sync_log(&format!(
+            "init configured={} auto_sync={} unavailable={} credentials={} tasks={}",
+            self.sync.config().is_some(),
+            self.sync.config().is_some_and(|config| config.auto_sync),
+            self.sync.unavailable_reason().is_some(),
+            record_summary(self.sync.record(SyncFile::Credentials)),
+            record_summary(self.sync.record(SyncFile::Tasks)),
+        ));
+    }
+
+    /// 附加一行同步診斷（未設定 `OHMYXJTU_SYNC_DEBUG=1` 時不做事）。
+    fn sync_log(&self, message: &str) {
+        sync_debug::log(self.sync.path(), message);
+    }
+
+    /// 診斷：記錄一次三方比對的輸入與結果。
+    fn log_evaluation(
+        &self,
+        job: &str,
+        file: SyncFile,
+        record: &FileRecord,
+        evaluation: &engine::Evaluation,
+    ) {
+        self.sync_log(&format!(
+            "{job} {} local_changed={} remote_changed={} remote_exists={} record.version={} remote.version={} plan={:?}",
+            file.remote_name(),
+            evaluation.local_changed,
+            evaluation.remote_changed,
+            !evaluation.remote_absent,
+            version_label(record.version.as_deref()),
+            version_label(evaluation.remote_version.as_deref()),
+            evaluation.plan,
+        ));
     }
 
     /// 把導入暫存的設定與記錄寫回 `sync.vault`。
@@ -133,6 +166,7 @@ impl Worker {
     /// 寫入），已變更則改報衝突；且一旦真的下載過，錯誤路徑也必須重新鎖定
     ///（見 [`Self::settle_sync`]）。
     pub(super) fn sync_now(&mut self) -> AppResult<()> {
+        self.sync_log("now start");
         let config = self.require_sync_config()?;
         let dav = self.webdav_for(&config);
         let plans = self.evaluate_all(&dav)?;
@@ -168,6 +202,7 @@ impl Worker {
         for (file, path) in self.sync_local.clone() {
             let record = self.sync.record(file).clone();
             let evaluation = engine::evaluate(dav, file, &path, &record)?;
+            self.log_evaluation("now", file, &record, &evaluation);
             plans.push((file, path, evaluation));
         }
         Ok(plans)
@@ -189,11 +224,19 @@ impl Worker {
                     let precondition = evaluation.precondition(record.etag.as_deref());
                     match engine::push(dav, file, &path, precondition) {
                         Ok(new) => {
+                            self.sync_log(&format!(
+                                "now {} push ok version={}",
+                                file.remote_name(),
+                                version_label(new.version.as_deref()),
+                            ));
                             self.sync.set_record(file, new)?;
                             uploaded += 1;
                         }
                         // 檢查後遠端被其他裝置改動（條件未通過）：不覆蓋，改報衝突。
-                        Err(AppError::WebDavConflict) => conflicts.push(file.remote_name()),
+                        Err(AppError::WebDavConflict) => {
+                            self.sync_log(&format!("now {} push conflict", file.remote_name()));
+                            conflicts.push(file.remote_name());
+                        }
                         Err(err) => return Err(err),
                     }
                 }
@@ -204,14 +247,25 @@ impl Worker {
                     // 之間不會再有並行寫入。）
                     let record = self.sync.record(file).clone();
                     if engine::local_changed(&path, &record)? {
+                        self.sync_log(&format!(
+                            "now {} pull abandoned: local changed after evaluation",
+                            file.remote_name()
+                        ));
                         conflicts.push(file.remote_name());
                     } else if self.pull_file(dav, file, &path)? {
                         downloaded += 1;
                     }
                 }
-                Plan::Conflict => conflicts.push(file.remote_name()),
+                Plan::Conflict => {
+                    self.sync_log(&format!("now {} conflict", file.remote_name()));
+                    conflicts.push(file.remote_name());
+                }
             }
         }
+        self.sync_log(&format!(
+            "now done uploaded={uploaded} downloaded={downloaded} conflicts={}",
+            conflicts.len()
+        ));
         self.finish_sync(&conflicts, uploaded, downloaded);
         Ok(())
     }
@@ -222,8 +276,14 @@ impl Worker {
     /// `set_record` 或下一筆下載失敗，都由 [`Self::settle_sync`] 確保重新鎖定。
     fn pull_file(&mut self, dav: &WebDav, file: SyncFile, path: &Path) -> AppResult<bool> {
         let Some(new) = engine::pull(dav, file, path)? else {
+            self.sync_log(&format!("pull {} remote absent", file.remote_name()));
             return Ok(false);
         };
+        self.sync_log(&format!(
+            "pull {} downloaded version={}",
+            file.remote_name(),
+            version_label(new.version.as_deref()),
+        ));
         self.sync_pulled = true;
         self.sync.set_record(file, new)?;
         Ok(true)
@@ -251,10 +311,13 @@ impl Worker {
     /// 遠端，也不在本機狀態可能因此變舊時下載——需要下載或解決衝突時，留給
     /// 使用者在設定中按「立即同步」。背景失敗只留提示，不當成操作失敗。
     pub(super) fn sync_auto(&mut self) -> AppResult<()> {
+        self.sync_log("auto start");
         if !self.sync.config().is_some_and(|config| config.auto_sync) {
+            self.sync_log("auto skipped: auto_sync disabled");
             return Ok(());
         }
         if let Err(err) = self.run_auto_upload() {
+            self.sync_log(&format!("auto failed: {err}"));
             self.emit(Event::Warning(format!("自动同步失败：{err}")));
         }
         Ok(())
@@ -270,17 +333,25 @@ impl Worker {
         for (file, path) in self.sync_local.clone() {
             let record = self.sync.record(file).clone();
             let evaluation = engine::evaluate(&dav, file, &path, &record)?;
+            self.log_evaluation("auto", file, &record, &evaluation);
             if evaluation.plan != Plan::Push {
                 continue;
             }
             let precondition = evaluation.precondition(record.etag.as_deref());
             match engine::push(&dav, file, &path, precondition) {
                 Ok(new) => {
+                    self.sync_log(&format!(
+                        "auto {} push ok version={}",
+                        file.remote_name(),
+                        version_label(new.version.as_deref()),
+                    ));
                     self.sync.set_record(file, new)?;
                     uploaded += 1;
                 }
                 // 自動模式絕不覆蓋遠端：檢查後遠端被改動時靜默略過。
-                Err(AppError::WebDavConflict) => {}
+                Err(AppError::WebDavConflict) => {
+                    self.sync_log(&format!("auto {} push conflict", file.remote_name()));
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -294,6 +365,7 @@ impl Worker {
 
     /// 以本機覆蓋遠端（強制；用於解決衝突）。
     pub(super) fn sync_push(&mut self) -> AppResult<()> {
+        self.sync_log("force-push start");
         let config = self.require_sync_config()?;
         let dav = self.webdav_for(&config);
         let mut uploaded = 0_u32;
@@ -303,6 +375,11 @@ impl Worker {
             }
             // 強制上傳：使用者主動要求以本機覆蓋遠端，故不帶條件請求。
             let new = engine::push(&dav, file, &path, Precondition::Any)?;
+            self.sync_log(&format!(
+                "force-push {} ok version={}",
+                file.remote_name(),
+                version_label(new.version.as_deref()),
+            ));
             self.sync.set_record(file, new)?;
             uploaded += 1;
         }
@@ -314,6 +391,7 @@ impl Worker {
 
     /// 以遠端覆蓋本機（強制；用於解決衝突）。
     pub(super) fn sync_pull(&mut self) -> AppResult<()> {
+        self.sync_log("force-pull start");
         let config = self.require_sync_config()?;
         let dav = self.webdav_for(&config);
         // 強制下載一定會覆寫本機檔案：先暫停任務服務寫入。
@@ -373,6 +451,7 @@ impl Worker {
     /// 切換自動同步。
     pub(super) fn set_sync_auto(&mut self, enabled: bool) -> AppResult<()> {
         self.sync.set_auto_sync(enabled)?;
+        self.sync_log(&format!("set auto_sync={enabled}"));
         self.emit_sync_state();
         Ok(())
     }
@@ -399,4 +478,26 @@ impl Worker {
             });
         }
     }
+}
+
+/// 診斷：同步記錄各欄位是否有值（只輸出有／無，不輸出值本身）。
+fn record_summary(record: &FileRecord) -> String {
+    format!(
+        "version:{} etag:{} hash:{}",
+        usize::from(record.version.is_some()),
+        usize::from(record.etag.is_some()),
+        usize::from(record.hash.is_some()),
+    )
+}
+
+/// 診斷：版本識別只保留前 16 個字元（`ETag` 可能很長，且通常只需前綴即可比對）。
+fn version_label(version: Option<&str>) -> String {
+    let Some(value) = version else {
+        return "-".to_owned();
+    };
+    let mut label: String = value.chars().take(16).collect();
+    if value.chars().count() > 16 {
+        label.push('…');
+    }
+    label
 }

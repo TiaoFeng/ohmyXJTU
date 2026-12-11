@@ -19,7 +19,7 @@ use crate::error::{AppError, AppResult};
 use crate::io;
 
 /// 憑證檔的 AAD 前綴（完整 AAD 由前綴與檔案格式版本組成）。
-const AAD_PREFIX: &str = "ohmyXJTU-vault";
+pub(crate) const AAD_PREFIX: &str = "ohmyXJTU-vault";
 
 /// 帳號憑證。
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

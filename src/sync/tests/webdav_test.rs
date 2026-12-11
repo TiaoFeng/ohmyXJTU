@@ -33,6 +33,16 @@ fn endpoint(responses: Vec<HttpResponse>) -> (Arc<FakeClient>, WebDav) {
     (client, dav)
 }
 
+/// 設定逾時後，請求會帶上它（解鎖前的同步必須能快速失敗）。
+#[test]
+fn with_timeout_bounds_every_request() {
+    let (client, dav) = endpoint(vec![response(200, &[], b"")]);
+    let dav = dav.with_timeout(std::time::Duration::from_secs(5));
+    dav.head("f.vault").expect("HEAD 应成功");
+    let request = client.last_request().expect("应有请求");
+    assert_eq!(request.timeout, Some(std::time::Duration::from_secs(5)));
+}
+
 /// 伺服器位址會正規化為以 `/` 結尾，再接上子目錄與檔名。
 #[test]
 fn url_for_normalizes_base_and_appends_the_subfolder() {

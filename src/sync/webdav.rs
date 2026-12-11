@@ -9,6 +9,7 @@
 //! 任何使用者可見的訊息或紀錄。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use zeroize::Zeroizing;
@@ -85,6 +86,8 @@ pub struct WebDav {
     client: Arc<dyn HttpClient>,
     base: String,
     auth: Zeroizing<String>,
+    /// 單一請求的逾時；`None` 代表沿用客戶端預設值。
+    timeout: Option<Duration>,
 }
 
 impl WebDav {
@@ -99,7 +102,17 @@ impl WebDav {
             client,
             base: normalize_base(&base.into()),
             auth: Zeroizing::new(basic_auth(account, app_password)),
+            timeout: None,
         }
+    }
+
+    /// 設定單一請求的逾時。
+    ///
+    /// 解鎖前的同步是輔助功能：伺服器不可達時必須快速失敗，不能讓使用者
+    /// 卡在解鎖畫面等預設的長逾時。
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     /// 遠端檔案網址（位於 `<伺服器位址>/ohmyXJTU/` 之下）。
@@ -256,6 +269,9 @@ impl WebDav {
     fn send(&self, mut request: HttpRequest) -> AppResult<HttpResponse> {
         if request.max_body.is_none() {
             request = request.limit_body(MAX_RESPONSE_BYTES);
+        }
+        if let Some(timeout) = self.timeout {
+            request = request.timeout(timeout);
         }
         self.client.send(
             request

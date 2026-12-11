@@ -121,6 +121,7 @@ impl ThreadWorker {
                 ),
             ],
             sync_pulled: false,
+            reported_sync_conflicts: Vec::new(),
             shutdown: false,
             tasks,
         };

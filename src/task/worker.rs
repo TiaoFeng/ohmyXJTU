@@ -269,6 +269,11 @@ struct Worker {
     /// 一旦為真，即使後續步驟失敗也必須重新鎖定（見 `sync::Worker::relock_after_pull`）：
     /// 記憶體中的憑證與任務清單已與磁碟不一致，沿用會反過來覆寫下載結果。
     sync_pulled: bool,
+    /// 上次已提示過的同步衝突（遠端檔名）。
+    ///
+    /// 自動同步會被每個任務事件觸發；同一個未解決的衝突只提示一次，集合
+    /// 改變時才再回報（見 `sync::Worker::run_auto_upload`）。
+    reported_sync_conflicts: Vec<&'static str>,
     /// 已收到結束指令；[`Worker::run`] 於迴圈開頭立即返回。
     shutdown: bool,
 }
@@ -345,6 +350,7 @@ pub(crate) fn spawn_with_tasks(
         pending_sync: None,
         sync_local,
         sync_pulled: false,
+        reported_sync_conflicts: Vec::new(),
         shutdown: false,
         tasks,
     };

@@ -184,32 +184,57 @@ pub(crate) struct Pulled {
     pub overwritten: bool,
 }
 
-/// 下載遠端檔案覆蓋本機，回傳結果；遠端缺此檔時回 `None`。
+/// 下載遠端檔案內容與中介資料，但**不寫入本機**；遠端缺此檔時回 `None`。
+///
+/// 與 [`commit_pull`] 分開，供「先驗證再覆寫」的呼叫端（解鎖前的同步）使用：
+/// 內容可以先以口令驗證，確認解得開之後才落盤。
+pub(crate) fn fetch(webdav: &WebDav, file: SyncFile) -> AppResult<Option<(Vec<u8>, RemoteMeta)>> {
+    let Some((bytes, meta)) = webdav.get(file.remote_name())? else {
+        return Ok(None);
+    };
+    ensure_container(file, &bytes)?;
+    Ok(Some((bytes, meta)))
+}
+
+/// 把已下載的內容寫入本機（覆寫前保留備份），回傳新的同步記錄。
 ///
 /// 覆寫前先把本機上一份內容保留為 `.bak`（見 [`crate::io::backup_private`]）：
 /// 遠端內容通過的只是結構檢查，是否能以目前口令解開要等下一次解鎖才知道；
 /// 備份讓「下載到解不開的檔案」仍有本機恢復途徑。解鎖成功後由存儲清理。
 ///
 /// 內容與本機完全相同時不覆寫：覆寫沒有帶來任何資料變更，卻會讓呼叫端被迫
-/// 重新鎖定與解鎖（見 `Pulled::overwritten`）。記錄仍會更新。
+/// 重新鎖定與解鎖（見 [`Pulled::overwritten`]）。記錄仍會更新。
+pub(crate) fn commit_pull(
+    webdav: &WebDav,
+    file: SyncFile,
+    local_path: &Path,
+    bytes: &[u8],
+    meta: &RemoteMeta,
+) -> AppResult<Pulled> {
+    let identical = read_local(local_path)?.as_deref() == Some(bytes);
+    if !identical {
+        io::backup_private(local_path)?;
+        io::write_private_atomic(local_path, bytes)?;
+    }
+    Ok(Pulled {
+        record: record_from(webdav, file, meta, Some(fingerprint(bytes))),
+        overwritten: !identical,
+    })
+}
+
+/// 下載遠端檔案覆蓋本機，回傳結果；遠端缺此檔時回 `None`。
+///
+/// 不做口令驗證：會中的下載沒有口令可用，內容能否解開由下一次解鎖驗證
+///（失敗時 `.bak` 仍保留）。解鎖前的同步請改用 [`fetch`] 加 [`commit_pull`]。
 pub(crate) fn pull(
     webdav: &WebDav,
     file: SyncFile,
     local_path: &Path,
 ) -> AppResult<Option<Pulled>> {
-    let Some((bytes, meta)) = webdav.get(file.remote_name())? else {
+    let Some((bytes, meta)) = fetch(webdav, file)? else {
         return Ok(None);
     };
-    ensure_container(file, &bytes)?;
-    let identical = read_local(local_path)?.as_deref() == Some(bytes.as_slice());
-    if !identical {
-        io::backup_private(local_path)?;
-        io::write_private_atomic(local_path, &bytes)?;
-    }
-    Ok(Some(Pulled {
-        record: record_from(webdav, file, &meta, Some(fingerprint(&bytes))),
-        overwritten: !identical,
-    }))
+    commit_pull(webdav, file, local_path, &bytes, &meta).map(Some)
 }
 
 /// 上傳本機檔案覆蓋遠端，回傳新的同步記錄。

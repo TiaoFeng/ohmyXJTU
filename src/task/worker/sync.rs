@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::{AppError, AppResult};
 use crate::sync::config::{self, FileRecord, SyncConfig, SyncFile};
@@ -13,6 +14,12 @@ use crate::sync::webdav::{Precondition, WebDav};
 use crate::task::protocol::{Event, SyncStateView};
 
 use super::{Worker, sync_debug};
+
+/// 解鎖前同步的單一請求逾時。
+///
+/// 同步是輔助功能：伺服器不可達時寧可快速失敗（解鎖照常），也不能讓使用者
+/// 在解鎖畫面等預設的長逾時。同步檔只有數 KB，5 秒對正常網路綽綽有餘。
+const PRE_UNLOCK_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 導入時暫存的設定與記錄：解鎖後才寫得進 `sync.vault`。
 pub(super) struct PendingSync {
@@ -31,21 +38,25 @@ impl Worker {
         )
     }
 
-    /// 解鎖後載入同步設定，並（有導入暫存時）寫回設定與記錄。
-    pub(super) fn init_sync(&mut self, passphrase: &str) {
+    /// 載入同步設定，並（有導入暫存時）寫回設定與記錄。
+    ///
+    /// 回傳需要告知使用者的提示而不直接送出事件：解鎖前的初始化發生在
+    /// `VaultReady` 之前，那時解鎖畫面看不到底欄訊息，由呼叫端在適當時機回報。
+    pub(super) fn init_sync(&mut self, passphrase: &str) -> Vec<String> {
+        let mut warnings = Vec::new();
         match self.sync.init(passphrase) {
-            Ok(Some(notice)) => self.emit(Event::Warning(notice)),
+            Ok(Some(notice)) => warnings.push(notice),
             Ok(None) => {}
             Err(err) => {
                 let message = format!("同步设置不可用（{err}）；本次会话无法使用坚果云同步");
                 self.sync.mark_unavailable(message.clone());
-                self.emit(Event::Warning(message));
+                warnings.push(message);
             }
         }
         if let Some(pending) = self.pending_sync.take()
             && let Err(err) = self.persist_pending_sync(pending)
         {
-            self.emit(Event::Warning(format!("同步设置保存失败：{err}")));
+            warnings.push(format!("同步设置保存失败：{err}"));
         }
         // 未設定且存儲可用時不必打擾介面（預設就是未設定）；存儲不可用時一定要
         // 回報，否則介面只會顯示「配置并启用同步」，而那個動作必定失敗。
@@ -60,6 +71,7 @@ impl Worker {
             record_summary(self.sync.record(SyncFile::Credentials)),
             record_summary(self.sync.record(SyncFile::Tasks)),
         ));
+        warnings
     }
 
     /// 附加一行同步診斷（未設定 `OHMYXJTU_SYNC_DEBUG=1` 時不做事）。
@@ -161,6 +173,101 @@ impl Worker {
         Ok(())
     }
 
+    /// 解鎖前的同步：口令還在手上，先把雲端的新內容拉下來，讓後續的
+    /// 憑證／任務載入直接讀到最新版本，不必「下載後重新鎖定、再輸入一次口令」。
+    ///
+    /// 只做 `Pull`：解鎖前沒有會話可暫停，也沒有記憶體狀態要作廢；上傳留給
+    /// 解鎖後的自動同步。下載內容先以同一口令驗證（見 [`Self::pull_before_unlock`]），
+    /// 解不開就保留本機檔案。失敗一律只回報、不中斷解鎖：同步是輔助功能，
+    /// 不可成為開啟程式的必要條件。
+    ///
+    /// 回傳應在 `VaultReady` 之後顯示的提示：解鎖畫面不顯示底欄訊息。
+    pub(super) fn sync_before_unlock(&mut self, passphrase: &str) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let Some(config) = self.sync.config().cloned() else {
+            return warnings;
+        };
+        if !config.auto_sync {
+            return warnings;
+        }
+        if let Err(err) = config::validate(&config) {
+            warnings.push(format!("解锁前同步失败：{err}"));
+            return warnings;
+        }
+        let dav = self
+            .webdav_for(&config)
+            .with_timeout(PRE_UNLOCK_SYNC_TIMEOUT);
+        let mut conflicts: Vec<&'static str> = Vec::new();
+        for (file, path) in self.sync_local.clone() {
+            let record = self.sync.record(file).clone();
+            let evaluation = match engine::evaluate(&dav, file, &path, &record) {
+                Ok(evaluation) => evaluation,
+                Err(err) => {
+                    warnings.push(format!("解锁前同步失败：{err}"));
+                    return warnings;
+                }
+            };
+            self.log_evaluation("unlock", file, &record, &evaluation);
+            match evaluation.plan {
+                Plan::Pull => {
+                    if let Err(err) = self.pull_before_unlock(&dav, file, &path, passphrase) {
+                        warnings.push(format!("解锁前同步失败：{err}"));
+                    }
+                }
+                Plan::Conflict => conflicts.push(file.remote_name()),
+                Plan::Noop | Plan::Push => {}
+            }
+        }
+        if !conflicts.is_empty() {
+            warnings.push(format!(
+                "解锁前同步未处理冲突：以下文件在本机与云端都被修改：{}（请在坚果云同步设置中选择上传或下载）",
+                conflicts.join("、")
+            ));
+        }
+        warnings
+    }
+
+    /// 解鎖前下載單一檔案：**先以口令驗證內容，通過才覆寫本機**。
+    ///
+    /// 驗證的是完整的 AEAD 認證（不只是結構檢查）：內容必須真的能以本次解鎖
+    /// 的口令解開。驗證失敗時本機檔案原封不動，使用者仍可正常解鎖。
+    fn pull_before_unlock(
+        &mut self,
+        dav: &WebDav,
+        file: SyncFile,
+        path: &Path,
+        passphrase: &str,
+    ) -> AppResult<()> {
+        let Some((bytes, meta)) = engine::fetch(dav, file)? else {
+            self.sync_log(&format!("unlock {} remote absent", file.remote_name()));
+            return Ok(());
+        };
+        if let Err(err) = crate::credentials::envelope::unseal(passphrase, aad_prefix(file), &bytes)
+        {
+            self.sync_log(&format!(
+                "unlock {} verify failed: {err}",
+                file.remote_name()
+            ));
+            return Err(AppError::webdav(format!(
+                "云端文件 {} 无法以当前口令解开（{err}），已保留本机文件",
+                file.remote_name()
+            )));
+        }
+        let pulled = engine::commit_pull(dav, file, path, &bytes, &meta)?;
+        self.sync_log(&format!(
+            "unlock {} {} version={}",
+            file.remote_name(),
+            if pulled.overwritten {
+                "downloaded"
+            } else {
+                "identical"
+            },
+            version_label(pulled.record.version.as_deref()),
+        ));
+        self.sync.set_record(file, pulled.record)?;
+        Ok(())
+    }
+
     /// 智慧同步：逐檔三方比對，只做無衝突的動作。
     ///
     /// 下載會覆寫本機檔案：只要評估出任何 `Plan::Pull`，就先暫停任務服務寫入，
@@ -259,7 +366,7 @@ impl Worker {
                             file.remote_name()
                         ));
                         outcome.conflicts.push(file.remote_name());
-                    } else if self.pull_file(dav, file, &path)? {
+                    } else if self.pull_file(dav, file, &path)?.is_some() {
                         outcome.downloaded += 1;
                     }
                 }
@@ -278,15 +385,18 @@ impl Worker {
         Ok(())
     }
 
-    /// 下載單一檔案，回傳是否確實覆寫了本機檔案。
+    /// 下載單一檔案。
+    ///
+    /// 回傳 `None` 代表遠端沒有此檔；`Some(overwritten)` 代表已下載，
+    /// `overwritten` 指出本機檔案是否確實被覆寫（否則內容相同、只更新記錄）。
     ///
     /// 覆寫後**立刻**立旗標 `sync_pulled`（在 `set_record` 之前）：之後無論
     /// `set_record` 或下一筆下載失敗，都由 [`Self::settle_sync`] 確保重新鎖定。
     /// 下載內容與本機相同時不算覆寫：只更新記錄，不強迫重新解鎖。
-    fn pull_file(&mut self, dav: &WebDav, file: SyncFile, path: &Path) -> AppResult<bool> {
+    fn pull_file(&mut self, dav: &WebDav, file: SyncFile, path: &Path) -> AppResult<Option<bool>> {
         let Some(pulled) = engine::pull(dav, file, path)? else {
             self.sync_log(&format!("pull {} remote absent", file.remote_name()));
-            return Ok(false);
+            return Ok(None);
         };
         self.sync_log(&format!(
             "pull {} {} version={}",
@@ -302,7 +412,7 @@ impl Worker {
             self.sync_pulled = true;
         }
         self.sync.set_record(file, pulled.record)?;
-        Ok(pulled.overwritten)
+        Ok(Some(pulled.overwritten))
     }
 
     /// 下載型同步的收尾：覆寫過本機就重新鎖定，否則恢復任務服務寫入。
@@ -385,7 +495,12 @@ impl Worker {
         }
         // 衝突不能靜默：使用者以為自動同步會把變更送出去，實際上它永遠不會
         // 覆蓋雲端，必須由人選擇保留哪一邊。放在完成訊息之後，讓它留在畫面上。
-        if !conflicts.is_empty() {
+        //
+        // 同一組未解決的衝突只提示一次：自動同步會被每個任務事件觸發，重複
+        // 提示只會洗版；集合改變（新增檔案或已解決）時才再回報。
+        conflicts.sort_unstable();
+        conflicts.dedup();
+        if !conflicts.is_empty() && conflicts != self.reported_sync_conflicts {
             self.emit(Event::SyncConflict {
                 message: format!(
                     "自动同步未上传：以下文件在本机与云端都被修改：{}（请在坚果云同步设置中选择上传本机或下载云端）",
@@ -393,12 +508,15 @@ impl Worker {
                 ),
             });
         }
+        self.reported_sync_conflicts = conflicts;
         Ok(())
     }
 
     /// 以本機覆蓋遠端（強制；用於解決衝突）。
     pub(super) fn sync_push(&mut self) -> AppResult<()> {
         self.sync_log("force-push start");
+        // 使用者主動解決衝突：下一次自動同步重新提示新的衝突集合。
+        self.reported_sync_conflicts.clear();
         let config = self.require_sync_config()?;
         let dav = self.webdav_for(&config);
         let mut uploaded = 0_u32;
@@ -425,9 +543,11 @@ impl Worker {
     /// 以遠端覆蓋本機（強制；用於解決衝突）。
     pub(super) fn sync_pull(&mut self) -> AppResult<()> {
         self.sync_log("force-pull start");
+        // 使用者主動解決衝突：下一次自動同步重新提示新的衝突集合。
+        self.reported_sync_conflicts.clear();
         let config = self.require_sync_config()?;
         let dav = self.webdav_for(&config);
-        // 強制下載一定會覆寫本機檔案：先暫停任務服務寫入。
+        // 強制下載可能覆寫本機檔案（內容相同時不會）：先暫停任務服務寫入。
         self.pause_tasks_for_sync()?;
         let outcome = self.run_pull(&dav);
         self.settle_sync(outcome, true).map(|_| ())
@@ -437,7 +557,7 @@ impl Worker {
     fn run_pull(&mut self, dav: &WebDav) -> AppResult<()> {
         let mut downloaded = 0_u32;
         for (file, path) in self.sync_local.clone() {
-            if self.pull_file(dav, file, &path)? {
+            if self.pull_file(dav, file, &path)?.is_some() {
                 downloaded += 1;
             }
         }
@@ -460,6 +580,8 @@ impl Worker {
     /// 內容的驗證：口令不符或檔案不是本程式的容器都會當場回報，而不是安靜地
     /// 沿用舊狀態。
     fn relock_after_pull(&mut self) {
+        // 重新解鎖後是新的會話：衝突提示要能重新出現。
+        self.reported_sync_conflicts.clear();
         self.reset_session_for_unlock();
         // 憑證檔本身也剛被雲端內容取代：記憶體中的憑證必須一併丟棄，否則它會
         // 反過來覆寫下載結果（見 `set_sync_config` 對「下載後重新解鎖」的說明）。
@@ -477,6 +599,8 @@ impl Worker {
             config.auto_sync = existing.auto_sync;
         }
         self.sync.set_config(config)?;
+        // 換了目標（或重新設定）：舊的衝突提示不再代表現況。
+        self.reported_sync_conflicts.clear();
         self.emit_sync_state();
         Ok(())
     }
@@ -489,9 +613,11 @@ impl Worker {
         Ok(())
     }
 
-    /// 清除同步設定與記錄。
+    /// 清除同步設定與記錄（連同診斷日誌）。
     pub(super) fn clear_sync_config(&mut self) -> AppResult<()> {
         self.sync.clear()?;
+        sync_debug::clear(self.sync.path());
+        self.reported_sync_conflicts.clear();
         self.emit_sync_state();
         Ok(())
     }
@@ -525,6 +651,14 @@ struct SyncOutcome {
     uploaded: u32,
     downloaded: u32,
     conflicts: Vec<&'static str>,
+}
+
+/// 受同步檔案對應的 AAD 前綴（與各自的存儲一致；驗證下載內容時使用）。
+fn aad_prefix(file: SyncFile) -> &'static str {
+    match file {
+        SyncFile::Credentials => crate::credentials::vault::AAD_PREFIX,
+        SyncFile::Tasks => crate::task::tasks::store::AAD_PREFIX,
+    }
 }
 
 /// 診斷：同步記錄各欄位是否有值（只輸出有／無，不輸出值本身）。

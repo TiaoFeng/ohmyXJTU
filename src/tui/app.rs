@@ -9,12 +9,12 @@ use ratatui::widgets::ListState;
 use crate::config::AccessPolicy;
 use crate::domain::activity::{self, ActivityGroup};
 use crate::domain::course_list::{self, CourseRow};
-use crate::domain::homework::{HomeworkGroup, HomeworkItem};
+use crate::domain::homework::{HomeworkGroup, HomeworkItem, HomeworkKind};
 use crate::domain::semester::TermCode;
 use crate::domain::todo::{self, PageRow, Priority, SortKey, SortMode, Task};
 use crate::model::{ActivityDetailView, FlowData, ScheduleData};
 use crate::session::{AccessMode, SiteKind};
-use crate::sites::lms::{LmsActivity, LmsCourse};
+use crate::sites::lms::{ActivityKind, LmsActivity, LmsCourse};
 use crate::task::{FailedTarget, HomeworkIssue, SyncStateView};
 use crate::text::{MAX_INLINE_CHARS, sanitize_inline};
 use crate::tone::Tone;
@@ -208,6 +208,8 @@ pub struct LmsState {
     ///
     /// 用途同 [`Self::activities_course`]。
     pub detail_activity: Option<String>,
+    /// `detail_activity` 的類型（測驗與活動走不同端點，重新載入時必須知道）。
+    pub detail_kind: Option<ActivityKind>,
     /// 活動詳情的捲動狀態。
     pub detail_scroll: ScrollState,
     /// 選取的課程索引。
@@ -290,8 +292,16 @@ impl TaskPageCounts {
 pub enum TaskEntryId {
     /// 自訂義任務的識別碼。
     Task(u64),
-    /// 思源學堂作業的活動識別碼。
-    Homework(String),
+    /// 思源學堂作業或測驗的識別碼。
+    ///
+    /// 作業與測驗來自不同的識別碼空間，可能重名；帶上來源類型才不會把選取
+    /// 錨定到另一個項目。
+    CourseItem {
+        /// 來源類型。
+        kind: HomeworkKind,
+        /// 活動／測驗識別碼。
+        id: String,
+    },
 }
 
 /// 任務頁目前選取的項目。
@@ -299,7 +309,7 @@ pub enum TaskEntryId {
 pub enum TaskEntry<'a> {
     /// 自訂義任務。
     Task(&'a Task),
-    /// 思源學堂作業。
+    /// 思源學堂作業或測驗。
     Homework(&'a HomeworkItem),
 }
 
@@ -308,7 +318,10 @@ impl TaskEntry<'_> {
     pub fn id(&self) -> TaskEntryId {
         match self {
             Self::Task(task) => TaskEntryId::Task(task.id),
-            Self::Homework(item) => TaskEntryId::Homework(item.activity_id.clone()),
+            Self::Homework(item) => TaskEntryId::CourseItem {
+                kind: item.kind(),
+                id: item.activity_id.clone(),
+            },
         }
     }
 }

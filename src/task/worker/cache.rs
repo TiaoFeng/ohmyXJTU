@@ -18,7 +18,7 @@ use crate::domain::schedule::CourseSlot;
 use crate::error::{AppError, AppResult};
 use crate::http::HttpRequest;
 use crate::session::SiteKind;
-use crate::sites::lms::{LmsActivity, LmsApi, LmsCourse, SubmissionSummary};
+use crate::sites::lms::{LmsActivity, LmsApi, LmsCourse, LmsExamSummary, SubmissionSummary};
 
 use super::Worker;
 use super::timing::Phase;
@@ -29,8 +29,14 @@ const LMS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 /// 單門課程的活動查詢結果（活動清單＋被跳過的項目數）。
 pub(super) type ActivitiesOutcome = AppResult<(Vec<LmsActivity>, usize)>;
 
+/// 單門課程的測驗查詢結果（測驗清單＋被跳過的項目數）。
+pub(super) type ExamsOutcome = AppResult<(Vec<LmsActivity>, usize)>;
+
 /// 單項活動詳情的查詢結果。
 pub(super) type DetailOutcome = AppResult<LmsActivity>;
+
+/// 單項測驗成績摘要的查詢結果。
+pub(super) type ExamSummaryOutcome = AppResult<LmsExamSummary>;
 
 /// 課表快取：整學期課程（合併後）與學期資訊。
 ///
@@ -56,6 +62,12 @@ pub(super) struct LmsCache {
     courses: Option<(Vec<LmsCourse>, usize, Instant)>,
     activities: HashMap<String, (Vec<LmsActivity>, usize, Instant)>,
     details: HashMap<String, (LmsActivity, Instant)>,
+    /// 課程測驗清單（與活動分開存放：兩者是不同的端點）。
+    exams: HashMap<String, (Vec<LmsActivity>, usize, Instant)>,
+    /// 測驗詳情（`/api/exams/{id}`）。
+    exam_details: HashMap<String, (LmsActivity, Instant)>,
+    /// 測驗成績摘要（`/api/exams/{id}/submissions`）。
+    exam_summaries: HashMap<String, (LmsExamSummary, Instant)>,
     /// 提交摘要與「是否已嘗試查過補交窗口」（不論成功或失敗）：後者避免重用
     /// 不完整的結果。
     summaries: HashMap<String, (SubmissionSummary, bool, Instant)>,
@@ -67,6 +79,9 @@ impl LmsCache {
         self.courses = None;
         self.activities.clear();
         self.details.clear();
+        self.exams.clear();
+        self.exam_details.clear();
+        self.exam_summaries.clear();
         self.summaries.clear();
     }
 
@@ -114,6 +129,53 @@ impl LmsCache {
     fn store_detail(&mut self, activity_id: &str, detail: &LmsActivity) {
         self.details
             .insert(activity_id.to_owned(), (detail.clone(), Instant::now()));
+    }
+
+    /// 取課程測驗快取（有效期內且非強制刷新時）。
+    fn exams(&self, course_id: &str, force: bool) -> Option<(Vec<LmsActivity>, usize)> {
+        if force {
+            return None;
+        }
+        let (exams, skipped, at) = self.exams.get(course_id)?;
+        (at.elapsed() < LMS_CACHE_TTL).then(|| (exams.clone(), *skipped))
+    }
+
+    /// 寫入課程測驗快取。
+    fn store_exams(&mut self, course_id: &str, exams: &[LmsActivity], skipped: usize) {
+        self.exams.insert(
+            course_id.to_owned(),
+            (exams.to_vec(), skipped, Instant::now()),
+        );
+    }
+
+    /// 取測驗詳情快取（有效期內且非強制刷新時）。
+    fn exam_detail(&self, exam_id: &str, force: bool) -> Option<LmsActivity> {
+        if force {
+            return None;
+        }
+        let (detail, at) = self.exam_details.get(exam_id)?;
+        (at.elapsed() < LMS_CACHE_TTL).then(|| detail.clone())
+    }
+
+    /// 寫入測驗詳情快取。
+    fn store_exam_detail(&mut self, exam_id: &str, detail: &LmsActivity) {
+        self.exam_details
+            .insert(exam_id.to_owned(), (detail.clone(), Instant::now()));
+    }
+
+    /// 取測驗成績摘要快取（有效期內且非強制刷新時）。
+    fn exam_summary(&self, exam_id: &str, force: bool) -> Option<LmsExamSummary> {
+        if force {
+            return None;
+        }
+        let (summary, at) = self.exam_summaries.get(exam_id)?;
+        (at.elapsed() < LMS_CACHE_TTL).then(|| summary.clone())
+    }
+
+    /// 寫入測驗成績摘要快取。
+    fn store_exam_summary(&mut self, exam_id: &str, summary: &LmsExamSummary) {
+        self.exam_summaries
+            .insert(exam_id.to_owned(), (summary.clone(), Instant::now()));
     }
 
     /// 取提交摘要快取（有效期內且非強制刷新時）。
@@ -238,6 +300,100 @@ impl Worker {
             .collect())
     }
 
+    /// 課程測驗（含被跳過的項目數）；有效期內重用快取。
+    pub(super) fn lms_exams(
+        &mut self,
+        course_id: &str,
+        force: bool,
+    ) -> AppResult<(Vec<LmsActivity>, usize)> {
+        if let Some(cached) = self.cache.exams(course_id, force) {
+            self.timing.note_hit();
+            return Ok(cached);
+        }
+        let session = self.session_mut()?;
+        let mut api = LmsApi::new(session);
+        let (exams, skipped) = api.course_exams(course_id)?;
+        self.cache.store_exams(course_id, &exams, skipped);
+        Ok((exams, skipped))
+    }
+
+    /// 一次取回多門課程的測驗（併發；有效期內重用快取）。
+    ///
+    /// 與 [`Self::lms_activities_batch`] 同一契約：外層 `Err` 代表整批無法進行，
+    /// 內層 `Err` 只代表該門課程失敗。
+    pub(super) fn lms_exams_batch(
+        &mut self,
+        course_ids: &[String],
+        force: bool,
+    ) -> AppResult<Vec<ExamsOutcome>> {
+        let mut slots: Vec<Option<ExamsOutcome>> = (0..course_ids.len()).map(|_| None).collect();
+        let mut pending: Vec<(usize, HttpRequest)> = Vec::new();
+
+        for (index, course_id) in course_ids.iter().enumerate() {
+            if let Some(cached) = self.cache.exams(course_id, force) {
+                self.timing.note_hit();
+                slots[index] = Some(Ok(cached));
+                continue;
+            }
+            match LmsApi::course_exams_request(course_id) {
+                Ok(request) => pending.push((index, request)),
+                // 識別碼不合法：只影響這一門課程，不是整批失敗。
+                Err(err) => slots[index] = Some(Err(err)),
+            }
+        }
+
+        if !pending.is_empty() {
+            let requests = pending.iter().map(|(_, request)| request.clone()).collect();
+            let responses = self.session_mut()?.send_batch(SiteKind::Lms, requests)?;
+            for ((index, _), response) in pending.iter().zip(responses) {
+                let parsed = response.and_then(|response| LmsApi::parse_course_exams(&response));
+                if let Ok((exams, skipped)) = parsed.as_ref() {
+                    self.cache.store_exams(&course_ids[*index], exams, *skipped);
+                }
+                slots[*index] = Some(parsed);
+            }
+        }
+
+        Ok(slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(AppError::protocol("课程测验的查询结果不完整"))))
+            .collect())
+    }
+
+    /// 測驗詳情（`/api/exams/{id}`；記憶體內快取先行）。
+    pub(super) fn lms_exam_detail(&mut self, exam_id: &str, force: bool) -> AppResult<LmsActivity> {
+        if let Some(cached) = self.cache.exam_detail(exam_id, force) {
+            self.timing.note_hit();
+            return Ok(cached);
+        }
+        let session = self.session_mut()?;
+        let mut api = LmsApi::new(session);
+        let detail = api.fetch_exam_detail(exam_id)?;
+        self.cache.store_exam_detail(exam_id, &detail);
+        Ok(detail)
+    }
+
+    /// 測驗成績摘要（分數與最近交卷時間；記憶體內快取先行）。
+    pub(super) fn lms_exam_summary(
+        &mut self,
+        exam_id: &str,
+        force: bool,
+    ) -> AppResult<LmsExamSummary> {
+        if let Some(cached) = self.cache.exam_summary(exam_id, force) {
+            self.timing.note_hit();
+            return Ok(cached);
+        }
+        let started = self.timing.mark();
+        let summary = {
+            let session = self.session_mut()?;
+            let mut api = LmsApi::new(session);
+            api.exam_summary(exam_id)
+        };
+        self.timing.record(Phase::Submission, started, 1);
+        let summary = summary?;
+        self.cache.store_exam_summary(exam_id, &summary);
+        Ok(summary)
+    }
     /// 活動詳情（記憶體內快取先行）。
     pub(super) fn lms_activity_detail(
         &mut self,
@@ -253,6 +409,49 @@ impl Worker {
         let detail = api.fetch_activity_detail(activity_id)?;
         self.cache.store_detail(activity_id, &detail);
         Ok(detail)
+    }
+
+    /// 一次取回多項測驗的成績摘要（併發；有效期內重用快取）。
+    ///
+    /// 與 [`Self::lms_detail_batch`] 同一契約：外層 `Err` 代表整批無法進行，
+    /// 內層 `Err` 只代表該項失敗。
+    pub(super) fn lms_exam_summaries_batch(
+        &mut self,
+        exam_ids: &[String],
+        force: bool,
+    ) -> AppResult<Vec<ExamSummaryOutcome>> {
+        let mut slots: Vec<Option<ExamSummaryOutcome>> =
+            (0..exam_ids.len()).map(|_| None).collect();
+        let mut pending: Vec<(usize, HttpRequest)> = Vec::new();
+
+        for (index, exam_id) in exam_ids.iter().enumerate() {
+            if let Some(cached) = self.cache.exam_summary(exam_id, force) {
+                self.timing.note_hit();
+                slots[index] = Some(Ok(cached));
+                continue;
+            }
+            match LmsApi::exam_summary_request(exam_id) {
+                Ok(request) => pending.push((index, request)),
+                Err(err) => slots[index] = Some(Err(err)),
+            }
+        }
+
+        if !pending.is_empty() {
+            let requests = pending.iter().map(|(_, request)| request.clone()).collect();
+            let responses = self.session_mut()?.send_batch(SiteKind::Lms, requests)?;
+            for ((index, _), response) in pending.iter().zip(responses) {
+                let parsed = response.and_then(|response| LmsApi::parse_exam_summary(&response));
+                if let Ok(summary) = parsed.as_ref() {
+                    self.cache.store_exam_summary(&exam_ids[*index], summary);
+                }
+                slots[*index] = Some(parsed);
+            }
+        }
+
+        Ok(slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(AppError::protocol("测验成绩的查询结果不完整"))))
+            .collect())
     }
 
     /// 一次取回多項活動的詳情（併發；有效期內重用快取）。

@@ -35,12 +35,27 @@ impl Worker {
         // 同步設定在 VaultReady 之後才載入：它的信封要重跑一次 Argon2id
         // （數百毫秒），不能拖到主畫面出現；此後工作者才處理後續任務，
         // 因此自動同步等請求屆時已就緒。
-        self.init_sync(passphrase);
+        //
+        // 首次建立保險庫不做解鎖前的同步：雲端內容可能來自另一個口令，
+        // 不能反過來覆寫使用者剛建立的憑證。
+        for warning in self.init_sync(passphrase) {
+            self.emit(Event::Warning(warning));
+        }
         Ok(())
     }
 
     /// 解鎖保險庫並開始會話。
     pub(super) fn unlock(&mut self, passphrase: &str) -> AppResult<()> {
+        // 已有同步設定時，先在解鎖**之前**對齊雲端：口令還在手上，拉下來的
+        // 憑證／任務檔可以立刻以同一口令驗證並載入，不必「下載後重新鎖定、
+        // 要求再輸入一次口令」。沒有 sync.vault 時維持原本的順序，避免為
+        // 未使用同步的人多付一次 Argon2id。
+        let sync_loaded = self.sync.path().is_file();
+        let mut warnings = Vec::new();
+        if sync_loaded {
+            warnings.extend(self.init_sync(passphrase));
+            warnings.extend(self.sync_before_unlock(passphrase));
+        }
         let credentials = self.vault.load(passphrase)?;
         self.start_session(credentials)?;
         // 任務檔與保險庫共用同一組口令；解鎖後才有金鑰可以讀寫。先送
@@ -49,11 +64,20 @@ impl Worker {
         // 介面收到 [`Event::VaultReady`] 後會送出 `Job::Preload`：工作者隨即
         // 登入兩個站點並預載四個頁面（見 [`Worker::preload`]）。
         self.emit(Event::VaultReady);
+        // 解鎖畫面不顯示底欄訊息：同步相關的提示等 `VaultReady` 之後再送，
+        // 否則會被「凭证已就绪」蓋掉（或根本看不見）。
+        for warning in warnings {
+            self.emit(Event::Warning(warning));
+        }
         // 設定檔重建的提示要等介面進到主畫面（底欄）才看得見。
         self.report_config_rebuild();
         self.report_vault_permissions();
         // 同步設定在 VaultReady 之後才載入（見 `create_vault` 的說明）。
-        self.init_sync(passphrase);
+        if !sync_loaded {
+            for warning in self.init_sync(passphrase) {
+                self.emit(Event::Warning(warning));
+            }
+        }
         Ok(())
     }
 

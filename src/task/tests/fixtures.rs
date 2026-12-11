@@ -8,6 +8,37 @@ use std::sync::OnceLock;
 use ::rsa::pkcs8::EncodePublicKey as _;
 use ::rsa::{RsaPrivateKey, RsaPublicKey};
 
+use crate::error::AppResult;
+use crate::http::fake::json;
+use crate::http::{HttpRequest, HttpResponse};
+
+/// 課程測驗查詢的預設空回應（不是測驗請求時回 `None`）。
+///
+/// 作業載入現在會一併查詢課程測驗；多數測試只關心作業，透過
+/// [`with_default_exams`] 讓它們不必逐一處理這個新端點。
+pub(super) fn default_exams(request: &HttpRequest) -> Option<HttpResponse> {
+    let url = &request.url;
+    (url.contains("/api/courses/") && url.ends_with("/exams"))
+        .then(|| json(serde_json::json!({ "exams": [] })))
+}
+
+/// 在回應器外層補上「課程沒有測驗」的預設回應。
+///
+/// 需要測驗資料的測試請直接用原始回應器（`Harness::new_raw`）。
+pub(super) fn with_default_exams<F>(
+    responder: F,
+) -> impl Fn(&HttpRequest) -> AppResult<HttpResponse> + Send + Sync + 'static
+where
+    F: Fn(&HttpRequest) -> AppResult<HttpResponse> + Send + Sync + 'static,
+{
+    move |request| {
+        if let Some(response) = default_exams(request) {
+            return Ok(response);
+        }
+        responder(request)
+    }
+}
+
 /// 考勤站點的登入頁位址（同時是帳密表單的提交位址）。
 pub(super) const ATTENDANCE_POST: &str = "https://login.xjtu.edu.cn/cas/login?service=attendance";
 /// 考勤站點的登入回跳位址（帶 `loginRequestId` 與 `ticket`）。

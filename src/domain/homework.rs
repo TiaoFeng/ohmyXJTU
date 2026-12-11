@@ -11,9 +11,14 @@
 //! - 沒有分數、學生提交數為 0 且尚在期限內（或無截止時間）：標記「待提交」。
 //! - 提交狀態無法確認且沒有分數：標記「待核实」，不得誤判為已提交或未提交。
 //!
-//! 「未完成」＝待提交＋可补交＋逾期。清單依分組（未完成 → 已完成 → 待核實）與
-//! 截止時間排序：同組內較早截止者在前、無截止時間者在最後，同鍵值再按課程、
-//! 標題、活動 ID 穩定排序。
+//! 線上測驗與作業共用同一份清單模型，但判定另有一套規則（見 [`judge_exam`]）：
+//! 已交卷一律「已完成」（次數是否用盡由尾欄的 `3/3` 呈現，分數只放詳情），
+//! 未交卷則依時間與開關狀態分為「未开放」「待作答」「逾期」；已交次數讀不到時
+//! 同樣標「待核实」。
+//!
+//! 「未完成」＝待提交＋未开放＋可补交＋逾期。清單依分組（未完成 → 已完成 →
+//! 待核實）與截止時間排序：同組內較早截止者在前、無截止時間者在最後，同鍵值
+//! 再按課程、標題、活動 ID 穩定排序。
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone as _};
 
@@ -26,8 +31,10 @@ pub(crate) const CAMPUS_UTC_OFFSET_SECS: i32 = 8 * 3600;
 /// 作業狀態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeworkState {
-    /// 尚未提交且未逾期。
+    /// 尚未提交且未逾期（測驗為「待作答」）。
     Pending,
+    /// 線上測驗尚未到開始時間。
+    Upcoming,
     /// 已過截止，但補交窗口仍開着（仍可補交）。
     LateOpen,
     /// 尚未提交且已過截止時間（無法補交或無法確認）。
@@ -47,6 +54,7 @@ impl HomeworkState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Pending => "待提交",
+            Self::Upcoming => "未开放",
             Self::LateOpen => "可补交",
             Self::Overdue => "逾期",
             Self::LateSubmitted => "已补交",
@@ -59,7 +67,7 @@ impl HomeworkState {
     /// 狀態語意色。
     pub fn tone(self) -> Tone {
         match self {
-            Self::Pending => Tone::Accent,
+            Self::Pending | Self::Upcoming => Tone::Accent,
             Self::LateOpen => Tone::Warning,
             Self::Overdue => Tone::Danger,
             Self::LateSubmitted | Self::Completed | Self::Graded => Tone::Success,
@@ -70,7 +78,9 @@ impl HomeworkState {
     /// 所屬分組。
     pub fn group(self) -> HomeworkGroup {
         match self {
-            Self::Pending | Self::LateOpen | Self::Overdue => HomeworkGroup::Unfinished,
+            Self::Pending | Self::Upcoming | Self::LateOpen | Self::Overdue => {
+                HomeworkGroup::Unfinished
+            }
             Self::LateSubmitted | Self::Completed | Self::Graded => HomeworkGroup::Completed,
             Self::Unknown => HomeworkGroup::Unknown,
         }
@@ -132,6 +142,52 @@ pub enum MakeUpStatus {
     Closed,
 }
 
+/// 線上測驗的補充事實（由站點層組裝）。
+///
+/// 與作業共用 [`HomeworkItem`] 的清單、分組與排序；測驗獨有的「還能不能作答」
+/// 與限時等資訊集中在這裡。分數與最近交卷時間仍放在
+/// [`SubmissionDetails::score`]／[`SubmissionDetails::latest_at`]，避免同一件事
+/// 有兩個來源。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExamDetails {
+    /// 開始時間（原始字串）。
+    pub start_time: Option<String>,
+    /// 已交次數；`None` 代表無法確認。
+    pub attempts_used: Option<u32>,
+    /// 允許的交卷次數；`None` 代表無法確認。
+    pub attempts_max: Option<u32>,
+    /// 伺服器標記是否已開始；`None` 代表缺少欄位（改以開始時間判斷）。
+    pub is_started: Option<bool>,
+    /// 伺服器標記是否已關閉。
+    pub is_closed: Option<bool>,
+    /// 是否已發布。
+    pub published: Option<bool>,
+    /// 限時（分鐘）。
+    pub limit_minutes: Option<u64>,
+    /// 分數是否已公布；`None` 代表無法確認。
+    pub score_announced: Option<bool>,
+}
+
+impl ExamDetails {
+    /// 剩餘作答次數：已交與上限都已知時才有值（下限為 0）。
+    pub fn attempts_left(&self) -> Option<u32> {
+        let used = self.attempts_used?;
+        let max = self.attempts_max?;
+        Some(max.saturating_sub(used))
+    }
+
+    /// 次數標籤（`1/3`）；讀不到的一側以 `?` 表示。
+    pub fn attempts_label(&self) -> String {
+        let used = self
+            .attempts_used
+            .map_or_else(|| "?".to_owned(), |value| value.to_string());
+        let max = self
+            .attempts_max
+            .map_or_else(|| "?".to_owned(), |value| value.to_string());
+        format!("{used}/{max}")
+    }
+}
+
 /// 提交與評分的補充事實（由站點層組裝）。
 ///
 /// 與 [`HomeworkInput::submission_count`] 分開：提交數決定「有沒有交」，這裡的
@@ -150,6 +206,12 @@ pub struct SubmissionDetails {
     pub make_up: MakeUpStatus,
     /// 補交截止時間（窗口開着時才有意義）。
     pub make_up_deadline: Option<String>,
+    /// 線上測驗的補充事實；`Some` 代表這一項是測驗。
+    ///
+    /// 放在這裡而不是 [`HomeworkItem`] 的獨立欄位，是為了讓作業與測驗共用同一份
+    /// 清單模型：有沒有測驗事實本身就是「這是作業還是測驗」的判據（見
+    /// [`HomeworkItem::kind`]）。
+    pub exam: Option<ExamDetails>,
 }
 
 /// 彙總輸入（由站點層組裝）。
@@ -175,6 +237,26 @@ pub struct HomeworkInput {
     pub details: SubmissionDetails,
     /// 無法確認提交狀態時的原因（顯示於「待核实」項目）。
     pub note: Option<String>,
+}
+
+/// 任務頁項目的來源類型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeworkKind {
+    /// 思源學堂作業。
+    #[default]
+    Homework,
+    /// 思源學堂線上測驗。
+    Exam,
+}
+
+impl HomeworkKind {
+    /// 對應的活動類型（供說明區塊挑選標題文案）。
+    pub fn activity_kind(self) -> crate::sites::lms::ActivityKind {
+        match self {
+            Self::Homework => crate::sites::lms::ActivityKind::Homework,
+            Self::Exam => crate::sites::lms::ActivityKind::Exam,
+        }
+    }
 }
 
 /// 彙總輸出。
@@ -203,6 +285,26 @@ pub struct HomeworkItem {
 }
 
 impl HomeworkItem {
+    /// 來源類型（有測驗事實即為測驗）。
+    pub fn kind(&self) -> HomeworkKind {
+        if self.details.exam.is_some() {
+            HomeworkKind::Exam
+        } else {
+            HomeworkKind::Homework
+        }
+    }
+
+    /// 列表與詳情顯示的狀態標籤。
+    ///
+    /// 測驗尚未開始作答時用「待作答」，與作業的「待提交」區分；其餘沿用
+    /// [`HomeworkState::label`]。
+    pub fn state_label(&self) -> &'static str {
+        match (self.state, self.kind()) {
+            (HomeworkState::Pending, HomeworkKind::Exam) => "待作答",
+            _ => self.state.label(),
+        }
+    }
+
     /// 關鍵字是否符合（作業標題或課程名稱，不分大小寫）。
     pub fn matches(&self, keyword: &str) -> bool {
         let keyword = keyword.trim().to_lowercase();
@@ -211,6 +313,46 @@ impl HomeworkItem {
         }
         self.title.to_lowercase().contains(&keyword)
             || self.course_name.to_lowercase().contains(&keyword)
+    }
+}
+
+/// 判定單一線上測驗的狀態。
+///
+/// 規則（已交次數是唯一判據，次數讀不到時一律「待核实」）：
+///
+/// - 已交過至少一次：不論次數是否用盡都算「已完成」——用盡與否由列表尾欄的
+///   `3/3` 呈現，不再另立狀態。
+/// - 零次、已過截止或被教師關閉：「逾期」。
+/// - 零次、尚未到開始時間（或未發布）：「未开放」。
+/// - 零次、已開始且仍在期限內：「待作答」。
+///
+/// 測驗刻意不沿用「有分數即已评分」：測驗是自動判分，若以分數覆蓋狀態，
+/// 「已交卷」這件事就永遠看不到。
+pub fn judge_exam(
+    exam: &ExamDetails,
+    end_time: Option<&str>,
+    now: DateTime<FixedOffset>,
+) -> HomeworkState {
+    let Some(attempts) = exam.attempts_used else {
+        return HomeworkState::Unknown;
+    };
+    if attempts > 0 {
+        return HomeworkState::Completed;
+    }
+    let past_deadline = parse_time(end_time).is_some_and(|deadline| deadline < now);
+    if exam.is_closed == Some(true) || past_deadline {
+        return HomeworkState::Overdue;
+    }
+    let started = exam
+        .is_started
+        .unwrap_or_else(|| match parse_time(exam.start_time.as_deref()) {
+            Some(start) => start <= now,
+            None => true,
+        });
+    if started && exam.published != Some(false) {
+        HomeworkState::Pending
+    } else {
+        HomeworkState::Upcoming
     }
 }
 
@@ -275,12 +417,15 @@ pub fn aggregate(items: &[HomeworkInput], now: DateTime<FixedOffset>) -> Vec<Hom
             description: input.description.clone(),
             submit_by_group: input.submit_by_group,
             details: input.details.clone(),
-            state: judge(
-                input.submission_count,
-                input.end_time.as_deref(),
-                &input.details,
-                now,
-            ),
+            state: match input.details.exam.as_ref() {
+                Some(exam) => judge_exam(exam, input.end_time.as_deref(), now),
+                None => judge(
+                    input.submission_count,
+                    input.end_time.as_deref(),
+                    &input.details,
+                    now,
+                ),
+            },
             note: input.note.clone(),
         })
         .collect();

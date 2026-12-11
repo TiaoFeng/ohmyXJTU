@@ -1,22 +1,22 @@
 //! 作業載入：步進狀態機與進度回報。
 //!
-//! `HomeworkRunner` 一次推進一格（課程 → 活動 → 提交摘要），每一步之間由
-//! 調度核心插入控制任務；每項作業完成後節流地回報部分結果。學期判定
-//!（明確選擇 → 考勤當前學期 → 記憶 → 選擇器）與課程過濾也在此。
+//! `HomeworkRunner` 一次推進一格（課程 → 作業與測驗 → 提交摘要／測驗成績），
+//! 每一步之間由調度核心插入控制任務；每項作業完成後節流地回報部分結果。學期
+//! 判定（明確選擇 → 考勤當前學期 → 記憶 → 選擇器）與課程過濾也在此。
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
 
-use crate::domain::homework::{self, HomeworkInput, MakeUpStatus, SubmissionDetails};
+use crate::domain::homework::{self, ExamDetails, HomeworkInput, MakeUpStatus, SubmissionDetails};
 use crate::domain::semester::{self, TermCode, TermResolution, TermSource};
 use crate::error::{AppError, AppResult};
 use crate::session::SiteKind;
 use crate::sites::lms::{ActivityKind, LmsActivity, LmsCourse, submission_failure_note};
 use crate::task::protocol::{Event, FailedTarget, HomeworkIssue, HomeworkUpdate, Job};
 
-use super::cache::{ActivitiesOutcome, DetailOutcome};
+use super::cache::{ActivitiesOutcome, DetailOutcome, ExamSummaryOutcome, ExamsOutcome};
 use super::timing::Phase;
 use super::{SiteFailure, Worker, is_recoverable};
 
@@ -78,12 +78,16 @@ struct HomeworkRunner {
     course_index: usize,
     /// 目前課程的作業活動。
     activities: Vec<LmsActivity>,
-    /// 已併發預取、等待取用的課程活動（鍵為課程索引；已過濾為作業）。
-    prefetched: HashMap<usize, ActivitiesOutcome>,
+    /// 已併發預取、等待取用的課程活動（鍵為課程索引；已過濾為作業與測驗）。
+    prefetched: HashMap<usize, CourseOutcome>,
     /// 已併發預取、等待取用的活動詳情（鍵為活動識別碼）。
     prefetched_details: HashMap<String, DetailOutcome>,
+    /// 已併發預取、等待取用的測驗成績摘要（鍵為測驗識別碼）。
+    prefetched_exams: HashMap<String, ExamSummaryOutcome>,
     /// 佇列中尚未預取詳情的作業識別碼（依處理順序），每步最多補一批。
     pending_details: VecDeque<String>,
+    /// 佇列中尚未預取成績摘要的測驗識別碼（依處理順序），每步最多補一批。
+    pending_exams: VecDeque<String>,
     /// 下一個活動的索引。
     activity_index: usize,
     /// 已彙總的輸入。
@@ -128,7 +132,9 @@ impl HomeworkRunner {
             activities: Vec::new(),
             prefetched: HashMap::new(),
             prefetched_details: HashMap::new(),
+            prefetched_exams: HashMap::new(),
             pending_details: VecDeque::new(),
+            pending_exams: VecDeque::new(),
             activity_index: 0,
             inputs: Vec::new(),
             failed_courses: 0,
@@ -172,12 +178,71 @@ impl HomeworkRunner {
     }
 }
 
-/// 只保留作業類型的活動（其餘類型在作業頁沒有用途）。
-fn homework_only(activities: Vec<LmsActivity>) -> Vec<LmsActivity> {
+/// 一門課程的查詢結果：外層 `Err` 代表整批無法進行（登入態失效等），
+/// 內層 `Err` 只代表該門課程失敗。
+type CourseOutcome = AppResult<CourseItems>;
+
+/// 一門課程的作業與測驗（已合併為任務頁項目）。
+struct CourseItems {
+    /// 作業與測驗（已過濾掉其他類型的活動）。
+    items: Vec<LmsActivity>,
+    /// 解析失敗而被跳過的項目數。
+    skipped: usize,
+    /// 活動或測驗至少一側查詢失敗：資料不完整，但已取得的部分仍可顯示。
+    incomplete: bool,
+}
+
+/// 合併同一門課程的活動與測驗。
+///
+/// 兩側各自成敗：只有**兩側都失敗**才算這門課程失敗（回傳 `Err`）；單側失敗
+/// 時保留另一側的資料並標記 `incomplete`，由呼叫端計入失敗課程數，讓使用者
+/// 知道這一門的資料不完整。
+fn combine_course_items(
+    activities: ActivitiesOutcome,
+    exams: ExamsOutcome,
+) -> AppResult<CourseItems> {
+    let mut items = Vec::new();
+    let mut skipped = 0_usize;
+    let mut failures: Vec<AppError> = Vec::new();
+
+    match activities {
+        Ok((activities, count)) => {
+            skipped += count;
+            items.extend(assignment_only(activities));
+        }
+        Err(err) => failures.push(err),
+    }
+    match exams {
+        Ok((exams, count)) => {
+            skipped += count;
+            items.extend(exams);
+        }
+        Err(err) => failures.push(err),
+    }
+
+    // 兩側都失敗才算整門課程失敗；單側失敗時保留另一側的資料。
+    if failures.len() == 2 {
+        return Err(failures.remove(0));
+    }
+    Ok(CourseItems {
+        items,
+        skipped,
+        incomplete: !failures.is_empty(),
+    })
+}
+
+/// 只保留任務頁需要的類型（作業與測驗；其餘活動在任務頁沒有用途）。
+fn assignment_only(activities: Vec<LmsActivity>) -> Vec<LmsActivity> {
     activities
         .into_iter()
-        .filter(|activity| activity.kind() == ActivityKind::Homework)
+        .filter(|activity| matches!(activity.kind(), ActivityKind::Homework | ActivityKind::Exam))
         .collect()
+}
+
+/// 測驗是否需要查成績摘要：已交過卷，且分數沒有被明確設定為「尚未公布」。
+fn needs_exam_summary(exam: &LmsActivity) -> bool {
+    exam.attempts_used().is_some_and(|attempts| attempts > 0)
+        && exam.is_announce_score_time_passed != Some(false)
 }
 
 /// 彙總「待核实」作業的共同原因（同一原因只列一次，依項數遞減再按文字排序）。
@@ -452,14 +517,19 @@ impl Worker {
                     .current_course()
                     .ok_or_else(|| AppError::protocol("课程索引越界"))?;
                 match self.course_activities_step(runner)? {
-                    Ok((activities, skipped)) => {
-                        if skipped > 0 {
+                    Ok(course_items) => {
+                        if course_items.incomplete {
+                            // 單側（活動或測驗）失敗：資料不完整，已取得的部分仍顯示。
+                            runner.failed_courses += 1;
+                        }
+                        if course_items.skipped > 0 {
                             self.emit(Event::Warning(format!(
-                                "已跳过 {skipped} 项无法解析的思源学堂数据"
+                                "已跳过 {} 项无法解析的思源学堂数据",
+                                course_items.skipped
                             )));
                         }
-                        // 預取時已過濾為作業類型。
-                        runner.activities = activities;
+                        // 預取時已過濾為作業與測驗。
+                        runner.activities = course_items.items;
                         runner.activity_index = 0;
                         runner.stage = if runner.activities.is_empty() {
                             HomeworkStage::AdvanceCourse
@@ -469,7 +539,7 @@ impl Worker {
                     }
                     // 登入態失效與連線層錯誤向上傳播（重登、路由回退或最終失敗）。
                     Err(err) if !is_recoverable(&err) => return Err(err),
-                    // 單門課程的活動列表失敗：略過該課程，其餘課程照常載入，
+                    // 單門課程的活動與測驗都失敗：略過該課程，其餘課程照常載入，
                     // 並在彙總中以數量提示（不將整批標為失敗）。
                     Err(_) => {
                         runner.failed_courses += 1;
@@ -487,22 +557,42 @@ impl Worker {
                     .current_course()
                     .cloned()
                     .ok_or_else(|| AppError::protocol("课程索引越界"))?;
-                // 詳情多已在同一批課程預取時一併抓回；尚未補齊時只補一個波次。
-                if !runner.prefetched_details.contains_key(&activity.id) {
-                    self.prefetch_details(runner)?;
-                }
-                let detail = match runner.prefetched_details.remove(&activity.id) {
-                    Some(detail) => detail,
-                    None => {
-                        // 防禦：預取遺漏（例如活動識別碼在批次後才出現）時
-                        // 就地補抓一筆，不讓作業無故變成「待核实」。
-                        let started = self.timing.mark();
-                        let detail = self.lms_activity_detail(&activity.id, runner.force);
-                        self.timing.record(Phase::Detail, started, 1);
-                        detail
+                let input = if activity.kind() == ActivityKind::Exam {
+                    // 測驗的已交次數與期限都在清單裡；只有分數需要再查一次。
+                    if needs_exam_summary(&activity)
+                        && !runner.prefetched_exams.contains_key(&activity.id)
+                    {
+                        self.prefetch_exams(runner)?;
                     }
+                    let summary = if needs_exam_summary(&activity) {
+                        let outcome = match runner.prefetched_exams.remove(&activity.id) {
+                            Some(outcome) => outcome,
+                            // 防禦：預取遺漏時就地補抓一筆。
+                            None => self.lms_exam_summary(&activity.id, runner.force),
+                        };
+                        Some(outcome)
+                    } else {
+                        None
+                    };
+                    self.exam_input(&course, &activity, summary)?
+                } else {
+                    // 詳情多已在同一批課程預取時一併抓回；尚未補齊時只補一個波次。
+                    if !runner.prefetched_details.contains_key(&activity.id) {
+                        self.prefetch_details(runner)?;
+                    }
+                    let detail = match runner.prefetched_details.remove(&activity.id) {
+                        Some(detail) => detail,
+                        None => {
+                            // 防禦：預取遺漏（例如活動識別碼在批次後才出現）時
+                            // 就地補抓一筆，不讓作業無故變成「待核实」。
+                            let started = self.timing.mark();
+                            let detail = self.lms_activity_detail(&activity.id, runner.force);
+                            self.timing.record(Phase::Detail, started, 1);
+                            detail
+                        }
+                    };
+                    self.homework_input(&course, &activity, detail, runner.force)?
                 };
-                let input = self.homework_input(&course, &activity, detail, runner.force)?;
                 runner.inputs.push(input);
                 self.timing.note_first_item();
 
@@ -535,17 +625,13 @@ impl Worker {
         Ok(())
     }
 
-    /// 取得目前課程的活動：優先取用預取結果，否則併發抓取後續數門課程。
+    /// 取得目前課程的作業與測驗：優先取用預取結果，否則併發抓取後續數門課程。
     ///
     /// 一次抓取 [`ACTIVITY_BATCH`] 門課程並放進 [`HomeworkRunner::prefetched`]，
-    /// 之後每一步直接取用；同一批課程的**作業詳情**也在這裡一併預取（放進
-    /// [`HomeworkRunner::prefetched_details`]），提交階段只負責算提交摘要。
-    /// 步進的節奏（每一步之間排空控制任務）因此不變，但序列往返的波次少了
-    /// 好幾倍；批次內單門課程失敗仍只影響那一門。
-    fn course_activities_step(
-        &mut self,
-        runner: &mut HomeworkRunner,
-    ) -> AppResult<ActivitiesOutcome> {
+    /// 之後每一步直接取用；同一批課程的**作業詳情**與**測驗成績**也在這裡一併
+    /// 預取，提交階段只負責組出彙總輸入。步進的節奏（每一步之間排空控制任務）
+    /// 因此不變，但序列往返的波次少了幾倍；批次內單門課程失敗仍只影響那一門。
+    fn course_activities_step(&mut self, runner: &mut HomeworkRunner) -> AppResult<CourseOutcome> {
         if let Some(result) = runner.prefetched.remove(&runner.course_index) {
             return Ok(result);
         }
@@ -559,47 +645,51 @@ impl Worker {
             .collect();
 
         let started = self.timing.mark();
-        let results = self.lms_activities_batch(&course_ids, runner.force)?;
+        let activities = self.lms_activities_batch(&course_ids, runner.force)?;
+        let exams = self.lms_exams_batch(&course_ids, runner.force)?;
         self.timing
-            .record(Phase::Activities, started, results.len());
+            .record(Phase::Activities, started, activities.len());
 
-        // 預取時就只留作業，並把整批課程的作業收進同一個待抓佇列：每批詳情
-        // 才湊得滿一個波次，不會因為「每門課只有一兩項作業」而一批只送一個
-        // 請求（詳情不可只在單門課程內批次）。
-        let results: Vec<ActivitiesOutcome> = results
+        // 合併後只留作業與測驗，並把整批課程的待抓項目收進共用佇列：每批詳情
+        // 才湊得滿一個波次，不會因為「每門課只有一兩項」而一批只送一個請求。
+        let results: Vec<CourseOutcome> = activities
             .into_iter()
-            .map(|result| result.map(|(activities, skipped)| (homework_only(activities), skipped)))
+            .zip(exams)
+            .map(|(activities, exams)| combine_course_items(activities, exams))
             .collect();
         for result in &results {
-            let Ok((activities, _)) = result else {
+            let Ok(course_items) = result else {
                 continue;
             };
-            // 診斷用：統計列表本身就帶了哪些提交欄位。若幾乎都有值，就能
-            // 靠列表判定提交狀態、只在開啟說明時才抓詳情。
-            for activity in activities {
-                self.timing.note_list_item(
-                    activity.submit_by_group.is_some(),
-                    activity.user_submit_count.is_some(),
-                    activity.group_id.is_some(),
-                );
+            for item in &course_items.items {
+                match item.kind() {
+                    ActivityKind::Homework => {
+                        // 診斷用：統計列表本身就帶了哪些提交欄位。
+                        self.timing.note_list_item(
+                            item.submit_by_group.is_some(),
+                            item.user_submit_count.is_some(),
+                            item.group_id.is_some(),
+                        );
+                        runner.pending_details.push_back(item.id.clone());
+                    }
+                    ActivityKind::Exam if needs_exam_summary(item) => {
+                        runner.pending_exams.push_back(item.id.clone());
+                    }
+                    _ => {}
+                }
             }
         }
-
-        // 詳情只先排入待抓佇列、送出一個波次；其餘由後續步進補齊。一次把整批
-        // 課程的詳情全部送出去，會讓「一門課含多項作業」時的等待隨波次累加，
-        // 期間（也是首批結果出來之前）無法處理控制任務。
-        runner.pending_details.extend(
-            results
-                .iter()
-                .filter_map(|result| result.as_ref().ok())
-                .flat_map(|(activities, _)| activities.iter().map(|activity| activity.id.clone())),
-        );
         self.prefetch_details(runner)?;
+        self.prefetch_exams(runner)?;
 
         let mut results = results.into_iter();
-        let current = results
-            .next()
-            .unwrap_or_else(|| Err(AppError::protocol("课程活动批次为空")));
+        let current = results.next().unwrap_or_else(|| {
+            Ok(CourseItems {
+                items: Vec::new(),
+                skipped: 0,
+                incomplete: false,
+            })
+        });
         for (offset, result) in results.enumerate() {
             runner.prefetched.insert(start + offset + 1, result);
         }
@@ -625,6 +715,28 @@ impl Worker {
         }
         for (activity_id, detail) in ids.into_iter().zip(details) {
             runner.prefetched_details.insert(activity_id, detail);
+        }
+        Ok(())
+    }
+
+    /// 補齊尚未預取的測驗成績：一次最多送出一個波次。
+    ///
+    /// 與 [`Self::prefetch_details`] 同一節奏；只有已交卷的測驗才會進佇列。
+    fn prefetch_exams(&mut self, runner: &mut HomeworkRunner) -> AppResult<()> {
+        let count = runner.pending_exams.len().min(DETAIL_BATCH);
+        if count == 0 {
+            return Ok(());
+        }
+        let ids: Vec<String> = runner.pending_exams.iter().take(count).cloned().collect();
+        let started = self.timing.mark();
+        let summaries = self.lms_exam_summaries_batch(&ids, runner.force)?;
+        self.timing
+            .record(Phase::Submission, started, summaries.len());
+        for _ in 0..count {
+            runner.pending_exams.pop_front();
+        }
+        for (exam_id, summary) in ids.into_iter().zip(summaries) {
+            runner.prefetched_exams.insert(exam_id, summary);
         }
         Ok(())
     }
@@ -692,11 +804,76 @@ impl Worker {
                         None => MakeUpStatus::NotApplicable,
                     },
                     make_up_deadline: summary.make_up_deadline,
+                    exam: None,
                 };
             }
             // 登入態失效與連線層錯誤向上傳播；其他單項失敗保留「待核实」。
             Err(err) if !is_recoverable(&err) => return Err(err),
             Err(err) => input.note = Some(submission_failure_note(&err)),
+        }
+        Ok(input)
+    }
+
+    /// 取得單一線上測驗的彙總輸入（已交次數與期限取自清單，分數來自成績摘要）。
+    fn exam_input(
+        &mut self,
+        course: &LmsCourse,
+        exam: &LmsActivity,
+        summary: Option<ExamSummaryOutcome>,
+    ) -> AppResult<HomeworkInput> {
+        let attempts_used = exam.attempts_used();
+        let mut input = HomeworkInput {
+            course_id: course.id.clone(),
+            course_name: course.name.clone(),
+            activity_id: exam.id.clone(),
+            title: exam.display_title(),
+            end_time: exam.end_time.clone(),
+            description: exam.body(),
+            submit_by_group: exam.submit_by_group,
+            // `submission_count` 與作業同一語意：零次是「確實沒交」，`None` 是
+            // 「無法確認」。測驗的判定會改看 `details.exam`，這裡保留是為了
+            // 讓「待核实」的彙總與診斷統計沿用同一條路徑。
+            submission_count: attempts_used.map(|attempts| attempts as usize),
+            details: SubmissionDetails {
+                exam: Some(ExamDetails {
+                    start_time: exam.start_time.clone(),
+                    attempts_used,
+                    attempts_max: exam.attempts_max(),
+                    is_started: exam.is_started,
+                    is_closed: exam.is_closed,
+                    published: exam.published,
+                    limit_minutes: exam.limit_time,
+                    score_announced: exam.is_announce_score_time_passed,
+                }),
+                ..SubmissionDetails::default()
+            },
+            note: attempts_used
+                .is_none()
+                .then(|| "无法确认答题次数".to_owned()),
+        };
+
+        if let Some(outcome) = summary {
+            match outcome {
+                Ok(summary) => {
+                    // 分數未公布時不顯示分數；已取得的交卷時間仍可用。
+                    input.details.score = if exam.is_announce_score_time_passed == Some(false) {
+                        None
+                    } else {
+                        summary.score
+                    };
+                    input.details.latest_at = summary.latest_submitted_at;
+                    input.details.student_submitted = attempts_used.is_some_and(|used| used > 0);
+                    if summary.skipped > 0 && input.details.score.is_none() {
+                        input.note = Some(format!(
+                            "无法确认得分：有 {} 条答卷无法解析",
+                            summary.skipped
+                        ));
+                    }
+                }
+                // 登入態失效與連線層錯誤向上傳播；其他單項失敗保留「待核实」。
+                Err(err) if !is_recoverable(&err) => return Err(err),
+                Err(err) => input.note = Some(format!("无法确认得分：{err}")),
+            }
         }
         Ok(input)
     }

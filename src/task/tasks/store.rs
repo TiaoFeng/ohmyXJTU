@@ -24,7 +24,7 @@ use crate::error::{AppError, AppResult};
 use crate::io;
 
 /// 任務檔的 AAD 前綴（與憑證保險庫的 `ohmyXJTU-vault` 區隔）。
-const AAD_PREFIX: &str = "ohmyXJTU-tasks";
+pub(crate) const AAD_PREFIX: &str = "ohmyXJTU-tasks";
 
 /// 任務檔的內容。
 #[derive(Debug, Default, Serialize, Deserialize)]

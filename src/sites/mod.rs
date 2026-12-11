@@ -265,6 +265,17 @@ where
     })
 }
 
+/// 缺欄位或型別不符時回傳 `None` 的 `u32`（接受數字與可解析的數字字串）。
+///
+/// 用於次數、限時這類小型數量欄位：伺服器偶爾以字串回傳數字，型別異常時只損失
+/// 這個數字，不讓整筆記錄解析失敗。
+pub(crate) fn optional_u32_lenient<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(optional_u64_lenient(deserializer)?.and_then(|number| u32::try_from(number).ok()))
+}
+
 /// 缺欄位或型別不符時回傳 `None` 的非負整數（接受數字與可解析的數字字串）。
 ///
 /// 用於純展示用的數量欄位（例如附件大小）：型別異常時只損失這個數字，不讓整份

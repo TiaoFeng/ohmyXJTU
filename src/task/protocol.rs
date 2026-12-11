@@ -166,6 +166,8 @@ pub enum Job {
     LoadActivityDetail {
         /// 活動識別碼。
         activity_id: String,
+        /// 活動類型（測驗走另一組端點，必須由呼叫端提供）。
+        kind: ActivityKind,
         /// 是否略過快取強制重新查詢（使用者按 `r`）。
         force: bool,
     },

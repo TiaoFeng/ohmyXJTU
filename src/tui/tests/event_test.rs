@@ -2113,6 +2113,7 @@ fn detail_updates_reset_scroll() {
             submit_by_group: Some(false),
             submissions: None,
             note: None,
+            ..ActivityDetailView::default()
         })),
     );
     assert_eq!(app.lms.detail_scroll.offset(), 0, "详情更新应回到顶端");

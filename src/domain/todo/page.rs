@@ -14,8 +14,8 @@ use super::{Priority, Task};
 
 /// 分段標題：自訂義任務（顯示在作業段之前）。
 pub const TASKS_HEADER: &str = "任务";
-/// 分段標題：思源學堂作業。
-pub const HOMEWORK_HEADER: &str = "作业";
+/// 分段標題：思源學堂作業與線上測驗。
+pub const HOMEWORK_HEADER: &str = "作业与测验";
 
 /// 任務頁的一列；分段標題與空白列不可選取。
 #[derive(Debug, Clone)]

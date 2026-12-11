@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::ListItem;
 
-use crate::domain::homework::HomeworkItem;
+use crate::domain::homework::{HomeworkItem, HomeworkKind};
 use crate::domain::todo::Task;
 use crate::text::fit_display;
 use crate::tui::theme::THEME;
@@ -25,7 +25,7 @@ pub(super) fn section_header_item(text: &str) -> ListItem<'static> {
     )))
 }
 
-/// 作業列：課程／標題／狀態／截止時間／（小组）。
+/// 作業列：課程／標題／狀態／截止時間／（小组或作答次數）。
 ///
 /// `checkbox` 為 `Some` 時代表目前在多選模式；作業列不可勾選，以空白佔位
 /// 維持與任務列相同的欄位對齊。
@@ -48,7 +48,7 @@ pub(super) fn homework_item(
         Style::default().fg(THEME.text),
     ));
     spans.push(Span::styled(
-        format!("{} ", fit_display(item.state.label(), columns.state)),
+        format!("{} ", fit_display(item.state_label(), columns.state)),
         THEME.status_style(item.state.tone()),
     ));
     spans.push(Span::styled(
@@ -57,11 +57,23 @@ pub(super) fn homework_item(
     ));
     if columns.group {
         spans.push(Span::styled(
-            fit_display(group_label(item.submit_by_group), GROUP_WIDTH),
+            fit_display(&tail_label(item), GROUP_WIDTH),
             THEME.muted_style(),
         ));
     }
     ListItem::new(Line::from(spans))
+}
+
+/// 作業與測驗共用的尾欄：作業顯示「小组」，測驗顯示作答次數（`1/3`）。
+fn tail_label(item: &HomeworkItem) -> String {
+    match item.kind() {
+        HomeworkKind::Homework => group_label(item.submit_by_group).to_owned(),
+        HomeworkKind::Exam => item
+            .details
+            .exam
+            .as_ref()
+            .map_or_else(String::new, |exam| exam.attempts_label()),
+    }
 }
 
 /// 自訂義任務列：優先級／內容／狀態／截止時間（與作業列共用欄位骨架）。

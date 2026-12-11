@@ -9,10 +9,10 @@ use chrono::{Datelike as _, Local, NaiveDate, Weekday};
 use crate::domain::semester::TermCode;
 use crate::domain::{attendance_match, schedule};
 use crate::error::{AppError, AppResult};
-use crate::model::{ActivityDetailView, FlowData, LessonEntry, ScheduleData};
+use crate::model::{ActivityDetailView, ExamDetailView, FlowData, LessonEntry, ScheduleData};
 use crate::session::SiteKind;
 use crate::sites::attendance::{AttendanceApi, RecordBatch};
-use crate::sites::lms::{self, ActivityKind, LmsActivity, LmsApi};
+use crate::sites::lms::{self, ActivityKind, LmsActivity, LmsApi, LmsExamSummary};
 use crate::task::protocol::{CoursesData, Event, Job};
 
 use super::cache::ScheduleCache;
@@ -265,21 +265,54 @@ impl Worker {
     }
 
     /// 課程活動列表。
+    ///
+    /// 思源學堂把活動與測驗分開放在兩個端點；介面把它們視為同一門課程的內容，
+    /// 因此在此合併。測驗查詢失敗只降級為「少一組測驗」，不讓整頁失敗（登入態
+    /// 失效仍向上傳播，交由統一重登）。
     pub(super) fn load_activities(
         &mut self,
         course_id: &str,
         force: bool,
     ) -> AppResult<Vec<LmsActivity>> {
-        let (activities, _) = self.lms_activities(course_id, force)?;
-        Ok(activities)
+        let (mut activities, _) = self.lms_activities(course_id, force)?;
+        match self.lms_exams(course_id, force) {
+            Ok((exams, skipped)) => {
+                if skipped > 0 {
+                    self.emit(Event::Warning(format!(
+                        "已跳过 {skipped} 项无法解析的测验数据"
+                    )));
+                }
+                // 活動端點若也回傳測驗（同一項目出現在兩處），以活動端點為準。
+                let existing: std::collections::HashSet<String> = activities
+                    .iter()
+                    .filter(|activity| activity.kind() == ActivityKind::Exam)
+                    .map(|activity| activity.id.clone())
+                    .collect();
+                activities.extend(
+                    exams
+                        .into_iter()
+                        .filter(|exam| !existing.contains(&exam.id)),
+                );
+                Ok(activities)
+            }
+            Err(err) if err.needs_relogin() => Err(err),
+            Err(err) => {
+                self.emit(Event::Warning(format!("无法加载课程测验：{err}")));
+                Ok(activities)
+            }
+        }
     }
 
     /// 活動詳情（供介面顯示）。
     pub(super) fn load_activity_detail(
         &mut self,
         activity_id: &str,
+        kind: ActivityKind,
         force: bool,
     ) -> AppResult<ActivityDetailView> {
+        if kind == ActivityKind::Exam {
+            return self.load_exam_detail(activity_id, force);
+        }
         let activity = self.lms_activity_detail(activity_id, force)?;
         // 正文先轉純文字：`activity_from` 會取走活動，且轉換只需做一次。
         let description = activity.body();
@@ -296,7 +329,46 @@ impl Worker {
             end_time: detail.activity.end_time,
             submit_by_group: detail.activity.submit_by_group,
             submissions: detail.submissions,
+            exam: None,
             note: detail.note,
+        })
+    }
+
+    /// 測驗詳情（含成績摘要）。
+    ///
+    /// 成績摘要查詢失敗只損失分數，仍顯示開放時間與作答次數；登入態失效向上
+    /// 傳播。
+    fn load_exam_detail(&mut self, exam_id: &str, force: bool) -> AppResult<ActivityDetailView> {
+        let exam = self.lms_exam_detail(exam_id, force)?;
+        let description = exam.body();
+        let summary = match self.lms_exam_summary(exam_id, force) {
+            Ok(summary) => Some(summary),
+            Err(err) if err.needs_relogin() => return Err(err),
+            Err(_) => None,
+        };
+        let note = summary
+            .is_none()
+            .then(|| "无法确认得分（测验成绩查询失败）".to_owned());
+        let exam_view = ExamDetailView {
+            start_time: exam.start_time.clone(),
+            attempts_used: exam.attempts_used(),
+            attempts_max: exam.attempts_max(),
+            limit_minutes: exam.limit_time,
+            score: announced_score(&exam, summary.as_ref()),
+            score_announced: exam.is_announce_score_time_passed,
+            closed: exam.is_closed,
+            latest_submitted_at: summary.and_then(|summary| summary.latest_submitted_at),
+        };
+        Ok(ActivityDetailView {
+            id: exam.id.clone(),
+            title: exam.display_title(),
+            kind: ActivityKind::Exam,
+            description,
+            end_time: exam.end_time.clone(),
+            submit_by_group: exam.submit_by_group,
+            submissions: None,
+            exam: Some(exam_view),
+            note,
         })
     }
 
@@ -330,6 +402,14 @@ impl Worker {
                     "无法确定作业所属课程，已改为打开思源学堂首页".to_owned(),
                 )),
             },
+            ActivityKind::Exam => {
+                match course_id.and_then(|course_id| lms::course_exam_url(course_id, activity_id)) {
+                    Some(exam_url) => url = exam_url,
+                    None => self.emit(Event::Warning(
+                        "无法确定测验所属课程，已改为打开思源学堂首页".to_owned(),
+                    )),
+                }
+            }
             ActivityKind::Material | ActivityKind::Unknown => {}
         }
         self.session_mut()?.rewrite_url(SiteKind::Lms, &url)
@@ -348,6 +428,17 @@ impl Worker {
         crate::system::browser::ensure_openable(&url)?;
         Ok(url)
     }
+}
+
+/// 測驗分數（是否公布為明確的「否」時不顯示）。
+///
+/// 教師可設定「公布時間」，未到時間前分數不該出現在畫面上。`None`（缺少欄位）
+/// 代表無法確認，此時仍顯示已取得的分數——那是使用者自己的成績。
+fn announced_score(exam: &LmsActivity, summary: Option<&LmsExamSummary>) -> Option<f64> {
+    if exam.is_announce_score_time_passed == Some(false) {
+        return None;
+    }
+    summary?.score
 }
 
 /// 學期外的空課表（沒有本週課程，只有提示原因）。

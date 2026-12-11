@@ -17,6 +17,8 @@ pub enum ActivityGroup {
     Lesson,
     /// 作業。
     Homework,
+    /// 線上測驗。
+    Exam,
     /// 資料。
     Material,
     /// 其他（未知類型）。
@@ -25,10 +27,11 @@ pub enum ActivityGroup {
 
 impl ActivityGroup {
     /// 全部組別（依顯示順序）。
-    pub const ALL: [ActivityGroup; 5] = [
+    pub const ALL: [ActivityGroup; 6] = [
         ActivityGroup::LectureLive,
         ActivityGroup::Lesson,
         ActivityGroup::Homework,
+        ActivityGroup::Exam,
         ActivityGroup::Material,
         ActivityGroup::Other,
     ];
@@ -39,6 +42,7 @@ impl ActivityGroup {
             ActivityGroup::LectureLive => "直播",
             ActivityGroup::Lesson => "课程内容",
             ActivityGroup::Homework => "作业",
+            ActivityGroup::Exam => "测验",
             ActivityGroup::Material => "资料",
             ActivityGroup::Other => "其他",
         }
@@ -50,6 +54,7 @@ impl ActivityGroup {
             ActivityKind::LectureLive => Self::LectureLive,
             ActivityKind::Lesson => Self::Lesson,
             ActivityKind::Homework => Self::Homework,
+            ActivityKind::Exam => Self::Exam,
             ActivityKind::Material => Self::Material,
             ActivityKind::Unknown => Self::Other,
         }

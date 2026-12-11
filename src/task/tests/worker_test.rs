@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use crate::auth::{AccountType, LoginReply, rsa};
 use crate::config::AccessPolicy;
 use crate::domain::attendance_match::LessonAttendance;
-use crate::domain::homework::HomeworkState;
+use crate::domain::homework::{ExamDetails, HomeworkKind, HomeworkState};
 use crate::domain::semester::{TermCode, TermSource};
 use crate::domain::todo::{Priority, Task};
 use crate::error::NetworkKind;
@@ -30,7 +30,7 @@ use crate::tui::text::InputLine;
 
 use super::fixtures::{
     ATTENDANCE_EXCHANGE, ATTENDANCE_POST, ATTENDANCE_TARGET, LMS_COURSES, LMS_HOME, LMS_POST,
-    TARGET_BODY, login_page, login_page_with_mfa, public_key_pem,
+    TARGET_BODY, login_page, login_page_with_mfa, public_key_pem, with_default_exams,
 };
 use super::*;
 
@@ -99,6 +99,13 @@ impl Harness {
     fn new(
         responder: impl Fn(&HttpRequest) -> AppResult<HttpResponse> + Send + Sync + 'static,
     ) -> Self {
+        Self::from_shared(Arc::new(with_default_exams(responder)), None)
+    }
+
+    /// 不補預設測驗回應的建構子：需要自行控制測驗端點回應的測試使用。
+    fn new_raw(
+        responder: impl Fn(&HttpRequest) -> AppResult<HttpResponse> + Send + Sync + 'static,
+    ) -> Self {
         Self::from_shared(Arc::new(responder), None)
     }
 
@@ -110,7 +117,7 @@ impl Harness {
         responder: impl Fn(&HttpRequest) -> AppResult<HttpResponse> + Send + Sync + 'static,
         built: Arc<AtomicUsize>,
     ) -> Self {
-        let responder: SharedResponder = Arc::new(responder);
+        let responder: SharedResponder = Arc::new(with_default_exams(responder));
         let factory_responder = Arc::clone(&responder);
         let factory: BackendFactory = Arc::new(move || {
             built.fetch_add(1, Ordering::SeqCst);
@@ -127,7 +134,7 @@ impl Harness {
         calls: Arc<AtomicUsize>,
         fail_from: usize,
     ) -> Self {
-        let responder: SharedResponder = Arc::new(responder);
+        let responder: SharedResponder = Arc::new(with_default_exams(responder));
         let factory_responder = Arc::clone(&responder);
         let factory: BackendFactory = Arc::new(move || {
             if calls.fetch_add(1, Ordering::SeqCst) >= fail_from {
@@ -224,6 +231,7 @@ impl Harness {
                     ),
                 ],
                 sync_pulled: false,
+                reported_sync_conflicts: Vec::new(),
                 shutdown: false,
                 tasks,
             },
@@ -2209,6 +2217,10 @@ impl FakeHomeworkSite {
             if url.ends_with(&format!("/courses/{course_id}/activities")) {
                 return Ok(json(payload.clone()));
             }
+        }
+        // 多數測試只關心作業：測驗一律回空清單（需要測驗的測試自行攔截）。
+        if url.contains("/api/courses/") && url.ends_with("/exams") {
+            return Ok(json(serde_json::json!({ "exams": [] })));
         }
         for (activity_id, payload) in &self.details {
             if url.ends_with(&format!("/api/activities/{activity_id}")) {
@@ -4238,6 +4250,7 @@ fn activity_detail_for_material_skips_submission_request() {
     harness
         .dispatch(Job::LoadActivityDetail {
             activity_id: "77".to_owned(),
+            kind: lms::ActivityKind::Homework,
             force: false,
         })
         .expect("加载详情");
@@ -4303,6 +4316,7 @@ fn forced_activity_detail_skips_the_cache() {
         harness
             .dispatch(Job::LoadActivityDetail {
                 activity_id: "77".to_owned(),
+                kind: lms::ActivityKind::Homework,
                 force,
             })
             .expect("加载活动详情");
@@ -4344,6 +4358,7 @@ fn activity_detail_for_homework_queries_submission_list() {
     harness
         .dispatch(Job::LoadActivityDetail {
             activity_id: "11".to_owned(),
+            kind: lms::ActivityKind::Homework,
             force: false,
         })
         .expect("加载详情");
@@ -4891,6 +4906,7 @@ fn only_open_activity_is_interactive() {
         },
         Job::LoadActivityDetail {
             activity_id: "1".to_owned(),
+            kind: lms::ActivityKind::Homework,
             force: false,
         },
         Job::SetHomeworkTerm {
@@ -5579,7 +5595,10 @@ fn homework_forced_refresh_refetches_details() {
 fn homework_reports_requests_and_elapsed() {
     let site = cached_homework_site();
     let system = Arc::clone(&site);
-    let mut harness = harness(move |request| system.handle(request));
+    // 這個測試比對「工作者的請求數」與站點實際收到的請求數，因此不套用預設
+    // 測驗外掛：測驗請求也要經過假站點記錄。
+    let mut harness = Harness::new_raw(move |request| system.handle(request));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
     harness.login_lms_only();
     harness.worker.config.homework_term = Some("2026-2027-1".to_owned());
 
@@ -7834,6 +7853,625 @@ fn sync_auto_only_uploads_when_enabled() {
     assert!(harness.saw(|event| matches!(event, Event::SyncDone { .. })));
 }
 
+/// 自動同步遇到衝突不得靜默：使用者以為變更已送出，實際上永遠不會上傳。
+#[test]
+fn sync_auto_reports_a_conflict_instead_of_silently_skipping() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "pw-12345"));
+    harness
+        .dispatch(Job::Unlock {
+            passphrase: "secret123".into(),
+        })
+        .expect("解锁应成功");
+    harness.set_webdav(|request| {
+        // 儲存設定前的連線測試：探測檔可寫即可。
+        if request.url.contains("ohmyXJTU-probe.tmp") {
+            return Ok(HttpResponse::new(201, request.url.clone(), b"".as_slice()));
+        }
+        match request.method {
+            Method::Head => Ok(HttpResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                headers: if request.url.contains("credentials") {
+                    vec![
+                        ("ETag".to_owned(), "c1".to_owned()),
+                        ("Last-Modified".to_owned(), "lm-c".to_owned()),
+                    ]
+                } else {
+                    vec![
+                        ("ETag".to_owned(), "t2".to_owned()),
+                        ("Last-Modified".to_owned(), "lm-t".to_owned()),
+                    ]
+                },
+                body: Vec::new(),
+            }),
+            _ => Err(AppError::config("自动同步不应写入")),
+        }
+    });
+    harness
+        .dispatch(Job::SetSyncConfig {
+            config: crate::sync::config::SyncConfig::new(
+                "https://dav.example/dav/",
+                "u@example.com",
+                "app-pass",
+            ),
+        })
+        .expect("保存同步设置应成功");
+    harness
+        .dispatch(Job::SetSyncAuto { enabled: true })
+        .expect("开启自动同步");
+
+    // 憑證：記錄與遠端一致 → Noop。
+    let cred_bytes = std::fs::read(harness.vault.path()).unwrap();
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Credentials,
+            crate::sync::config::FileRecord {
+                version: Some("c1".to_owned()),
+                etag: Some("\"c1\"".to_owned()),
+                last_modified: Some("lm-c".to_owned()),
+                hash: Some(crate::sync::engine::fingerprint(&cred_bytes)),
+            },
+        )
+        .expect("写入凭据记录");
+    // 任務：本機與遠端都比記錄新 → Conflict。
+    std::fs::write(harness.tasks_path(), b"local-tasks").unwrap();
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Tasks,
+            crate::sync::config::FileRecord {
+                version: Some("t1".to_owned()),
+                etag: Some("\"t1\"".to_owned()),
+                last_modified: Some("lm-old".to_owned()),
+                hash: Some("stale".to_owned()),
+            },
+        )
+        .expect("写入任务记录");
+
+    harness.dispatch(Job::SyncAuto).expect("自动同步应成功");
+    let events = harness.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::SyncConflict { message } if message.contains("ohmyXJTU-tasks.vault")
+        )),
+        "冲突应明确回报：{events:?}"
+    );
+}
+
+/// 下載內容與本機相同時不得重新鎖定：沒有資料變更，不該逼使用者再解鎖一次。
+#[test]
+fn sync_now_keeps_the_session_when_the_pulled_content_is_identical() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "pw-12345"));
+    harness
+        .dispatch(Job::Unlock {
+            passphrase: "secret123".into(),
+        })
+        .expect("解锁应成功");
+    let local = crate::credentials::envelope::seal("secret123", "ohmyXJTU-tasks", b"same")
+        .expect("建立测试信封")
+        .0;
+    std::fs::write(harness.tasks_path(), &local).unwrap();
+    let remote = local.clone();
+    harness.set_webdav(move |request| {
+        // 儲存設定前的連線測試：探測檔可寫即可。
+        if request.url.contains("ohmyXJTU-probe.tmp") {
+            return Ok(HttpResponse::new(201, request.url.clone(), b"".as_slice()));
+        }
+        match request.method {
+            Method::Head => {
+                if request.url.contains("credentials") {
+                    Ok(HttpResponse::new(404, request.url.clone(), b"".as_slice()))
+                } else {
+                    Ok(HttpResponse {
+                        status: 200,
+                        final_url: request.url.clone(),
+                        headers: vec![
+                            ("ETag".to_owned(), "t1".to_owned()),
+                            ("Last-Modified".to_owned(), "lm-t".to_owned()),
+                        ],
+                        body: Vec::new(),
+                    })
+                }
+            }
+            Method::Get => Ok(HttpResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                headers: vec![("ETag".to_owned(), "t1".to_owned())],
+                body: remote.clone(),
+            }),
+            _ => Err(AppError::config("不应写入")),
+        }
+    });
+    harness
+        .dispatch(Job::SetSyncConfig {
+            config: crate::sync::config::SyncConfig::new(
+                "https://dav.example/dav/",
+                "u@example.com",
+                "app-pass",
+            ),
+        })
+        .expect("保存同步设置应成功");
+    let cred_bytes = std::fs::read(harness.vault.path()).unwrap();
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Credentials,
+            crate::sync::config::FileRecord {
+                hash: Some(crate::sync::engine::fingerprint(&cred_bytes)),
+                ..Default::default()
+            },
+        )
+        .expect("写入凭据记录");
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Tasks,
+            crate::sync::config::FileRecord {
+                version: Some("old".to_owned()),
+                etag: Some("\"old\"".to_owned()),
+                last_modified: Some("lm-old".to_owned()),
+                hash: Some(crate::sync::engine::fingerprint(&local)),
+            },
+        )
+        .expect("写入任务记录");
+
+    harness.dispatch(Job::SyncNow).expect("同步应成功");
+    let events = harness.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::SyncRelocked)),
+        "相同内容不应要求重新解锁：{events:?}"
+    );
+    assert!(harness.worker.session.is_some(), "会话应保留");
+    assert!(
+        !crate::io::backup_path(&harness.tasks_path()).exists(),
+        "没有覆写就不该留下备份"
+    );
+}
+
+/// 解鎖前先拉取：遠端憑證／任務檔較新時，以同一次口令下載、驗證並載入，
+/// 不需要「下載後重新鎖定、再輸入一次口令」。
+#[test]
+fn unlock_pulls_changed_remote_files_before_loading_them() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    let local_credentials = std::fs::read(harness.vault.path()).unwrap();
+
+    let remote_credentials = crate::credentials::envelope::seal(
+        "secret123",
+        crate::credentials::vault::AAD_PREFIX,
+        &serde_json::to_vec(&Credentials::new("3120009999", "remote-password")).unwrap(),
+    )
+    .expect("建立远端凭据信封")
+    .0;
+    let remote_tasks = crate::credentials::envelope::seal(
+        "secret123",
+        crate::task::tasks::store::AAD_PREFIX,
+        br#"{"tasks":[]}"#,
+    )
+    .expect("建立远端任务信封")
+    .0;
+
+    let served_credentials = remote_credentials.clone();
+    let served_tasks = remote_tasks.clone();
+    harness.set_webdav(move |request| {
+        let is_credentials = request.url.contains("credentials");
+        let (etag, modified, body) = if is_credentials {
+            ("c2", "lm-c2", served_credentials.as_slice())
+        } else {
+            ("t2", "lm-t2", served_tasks.as_slice())
+        };
+        let headers = |with_etag: bool| {
+            let mut headers = vec![("Last-Modified".to_owned(), modified.to_owned())];
+            if with_etag {
+                headers.push(("ETag".to_owned(), etag.to_owned()));
+            }
+            headers
+        };
+        match request.method {
+            // 模擬堅果雲：HEAD 只回時間戳、GET 兩種都有。
+            Method::Head => Ok(HttpResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                headers: headers(false),
+                body: Vec::new(),
+            }),
+            Method::Get => Ok(HttpResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                headers: headers(true),
+                body: body.to_vec(),
+            }),
+            _ => Err(AppError::config("解锁前同步不应写入远端")),
+        }
+    });
+
+    harness
+        .worker
+        .sync
+        .init("secret123")
+        .expect("初始化同步存储");
+    harness
+        .worker
+        .sync
+        .set_config(crate::sync::config::SyncConfig::new(
+            "https://dav.example/dav/",
+            "u@example.com",
+            "app-pass",
+        ))
+        .expect("写入同步设置");
+    harness
+        .worker
+        .sync
+        .set_auto_sync(true)
+        .expect("开启自动同步");
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Credentials,
+            crate::sync::config::FileRecord {
+                version: Some("c1".to_owned()),
+                etag: Some("\"c1\"".to_owned()),
+                last_modified: Some("lm-c1".to_owned()),
+                hash: Some(crate::sync::engine::fingerprint(&local_credentials)),
+            },
+        )
+        .expect("写入凭据记录");
+
+    harness
+        .dispatch(Job::Unlock {
+            passphrase: "secret123".into(),
+        })
+        .expect("解锁应成功");
+
+    let events = harness.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::SyncRelocked)),
+        "解鎖前拉取不應重新鎖定：{events:?}"
+    );
+    assert_eq!(
+        std::fs::read(harness.vault.path()).unwrap(),
+        remote_credentials,
+        "本机凭据应已被远端版本取代"
+    );
+    assert_eq!(
+        std::fs::read(harness.tasks_path()).unwrap(),
+        remote_tasks,
+        "本机任务应已被远端版本取代"
+    );
+    assert_eq!(
+        harness
+            .worker
+            .credentials
+            .as_ref()
+            .map(|credentials| credentials.username.as_str()),
+        Some("3120009999"),
+        "解鎖應直接載入下載後的憑證，而不是舊的記憶體內容"
+    );
+}
+
+/// 遠端內容解不開時保留本機檔案：不能因為雲端有一份壞檔就讓使用者無法解鎖。
+#[test]
+fn unlock_keeps_the_local_file_when_the_remote_cannot_be_decrypted() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    let local_credentials = std::fs::read(harness.vault.path()).unwrap();
+
+    let remote_credentials = crate::credentials::envelope::seal(
+        "other-passphrase",
+        crate::credentials::vault::AAD_PREFIX,
+        br#"{"username":"3120009999","password":"other"}"#,
+    )
+    .expect("建立远端信封")
+    .0;
+    let served = remote_credentials.clone();
+    harness.set_webdav(move |request| match request.method {
+        Method::Head => Ok(HttpResponse {
+            status: 200,
+            final_url: request.url.clone(),
+            headers: vec![("ETag".to_owned(), "c2".to_owned())],
+            body: Vec::new(),
+        }),
+        Method::Get => Ok(HttpResponse {
+            status: 200,
+            final_url: request.url.clone(),
+            headers: vec![("ETag".to_owned(), "c2".to_owned())],
+            body: served.clone(),
+        }),
+        _ => Err(AppError::config("解锁前同步不应写入远端")),
+    });
+
+    harness
+        .worker
+        .sync
+        .init("secret123")
+        .expect("初始化同步存储");
+    harness
+        .worker
+        .sync
+        .set_config(crate::sync::config::SyncConfig::new(
+            "https://dav.example/dav/",
+            "u@example.com",
+            "app-pass",
+        ))
+        .expect("写入同步设置");
+    harness
+        .worker
+        .sync
+        .set_auto_sync(true)
+        .expect("开启自动同步");
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Credentials,
+            crate::sync::config::FileRecord {
+                version: Some("c1".to_owned()),
+                etag: Some("\"c1\"".to_owned()),
+                last_modified: None,
+                hash: Some(crate::sync::engine::fingerprint(&local_credentials)),
+            },
+        )
+        .expect("写入凭据记录");
+
+    harness
+        .dispatch(Job::Unlock {
+            passphrase: "secret123".into(),
+        })
+        .expect("解鎖不應因同步失敗而中斷");
+
+    let events = harness.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Warning(message) if message.contains("无法以当前口令解开")
+        )),
+        "應提示遠端內容解不開：{events:?}"
+    );
+    assert_eq!(
+        std::fs::read(harness.vault.path()).unwrap(),
+        local_credentials,
+        "驗證失敗不得覆寫本機檔案"
+    );
+    assert_eq!(
+        harness
+            .worker
+            .credentials
+            .as_ref()
+            .map(|credentials| credentials.username.as_str()),
+        Some("3120000001"),
+        "仍應以本機憑證解鎖"
+    );
+}
+
+/// 解鎖前拉取到相同內容：只更新記錄，不覆寫、不留備份。
+#[test]
+fn unlock_does_not_rewrite_identical_remote_content() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    let local = crate::credentials::envelope::seal(
+        "secret123",
+        crate::task::tasks::store::AAD_PREFIX,
+        br#"{"tasks":[]}"#,
+    )
+    .expect("建立本机任务信封")
+    .0;
+    std::fs::write(harness.tasks_path(), &local).unwrap();
+
+    let served = local.clone();
+    harness.set_webdav(move |request| {
+        if request.url.contains("credentials") {
+            return Ok(HttpResponse::new(404, request.url.clone(), b"".as_slice()));
+        }
+        match request.method {
+            Method::Head => Ok(HttpResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                headers: vec![("ETag".to_owned(), "t2".to_owned())],
+                body: Vec::new(),
+            }),
+            Method::Get => Ok(HttpResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                headers: vec![("ETag".to_owned(), "t2".to_owned())],
+                body: served.clone(),
+            }),
+            _ => Err(AppError::config("不应写入")),
+        }
+    });
+
+    harness
+        .worker
+        .sync
+        .init("secret123")
+        .expect("初始化同步存储");
+    harness
+        .worker
+        .sync
+        .set_config(crate::sync::config::SyncConfig::new(
+            "https://dav.example/dav/",
+            "u@example.com",
+            "app-pass",
+        ))
+        .expect("写入同步设置");
+    harness
+        .worker
+        .sync
+        .set_auto_sync(true)
+        .expect("开启自动同步");
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Tasks,
+            crate::sync::config::FileRecord {
+                version: Some("t1".to_owned()),
+                etag: Some("\"t1\"".to_owned()),
+                last_modified: None,
+                hash: Some(crate::sync::engine::fingerprint(&local)),
+            },
+        )
+        .expect("写入任务记录");
+
+    harness
+        .dispatch(Job::Unlock {
+            passphrase: "secret123".into(),
+        })
+        .expect("解锁应成功");
+
+    let events = harness.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::SyncRelocked)),
+        "內容相同不應重新鎖定：{events:?}"
+    );
+    assert_eq!(
+        std::fs::read(harness.tasks_path()).unwrap(),
+        local,
+        "內容相同時不應改寫本機檔案"
+    );
+    assert!(
+        !crate::io::backup_path(&harness.tasks_path()).exists(),
+        "沒有覆寫就不該留下備份"
+    );
+    assert_eq!(
+        harness
+            .worker
+            .sync
+            .record(crate::sync::config::SyncFile::Tasks)
+            .version
+            .as_deref(),
+        Some("t2"),
+        "記錄應已對齊遠端版本，下次才不會重複下載"
+    );
+}
+
+/// 解鎖前同步遇到衝突：只提示、不覆寫，解鎖照常完成。
+#[test]
+fn unlock_reports_sync_conflicts_without_blocking() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+
+    harness.set_webdav(|request| {
+        if request.url.contains("credentials") {
+            match request.method {
+                Method::Head => Ok(HttpResponse {
+                    status: 200,
+                    final_url: request.url.clone(),
+                    headers: vec![("ETag".to_owned(), "remote".to_owned())],
+                    body: Vec::new(),
+                }),
+                _ => Err(AppError::config("冲突时不应下载或上传")),
+            }
+        } else {
+            Ok(HttpResponse::new(404, request.url.clone(), b"".as_slice()))
+        }
+    });
+
+    harness
+        .worker
+        .sync
+        .init("secret123")
+        .expect("初始化同步存储");
+    harness
+        .worker
+        .sync
+        .set_config(crate::sync::config::SyncConfig::new(
+            "https://dav.example/dav/",
+            "u@example.com",
+            "app-pass",
+        ))
+        .expect("写入同步设置");
+    harness
+        .worker
+        .sync
+        .set_auto_sync(true)
+        .expect("开启自动同步");
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Credentials,
+            crate::sync::config::FileRecord {
+                version: Some("old".to_owned()),
+                etag: Some("\"old\"".to_owned()),
+                last_modified: None,
+                // 與實際內容不符：本機也被視為已變更。
+                hash: Some("stale".to_owned()),
+            },
+        )
+        .expect("写入凭据记录");
+
+    harness
+        .dispatch(Job::Unlock {
+            passphrase: "secret123".into(),
+        })
+        .expect("解鎖不應因同步衝突而中斷");
+
+    let events = harness.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Warning(message) if message.contains("未处理冲突")
+        )),
+        "應提示衝突：{events:?}"
+    );
+    assert!(harness.worker.session.is_some(), "解鎖應照常完成");
+}
+
+/// 未開啟自動同步：解鎖前不做任何 WebDAV 請求。
+#[test]
+fn unlock_does_not_sync_before_loading_when_auto_sync_is_off() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    let contacted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&contacted);
+    harness.set_webdav(move |request| {
+        if request.url.contains("ohmyXJTU-") {
+            flag.store(true, Ordering::SeqCst);
+        }
+        Ok(HttpResponse::new(200, request.url.clone(), b"".as_slice()))
+    });
+
+    harness
+        .worker
+        .sync
+        .init("secret123")
+        .expect("初始化同步存储");
+    harness
+        .worker
+        .sync
+        .set_config(crate::sync::config::SyncConfig::new(
+            "https://dav.example/dav/",
+            "u@example.com",
+            "app-pass",
+        ))
+        .expect("写入同步设置");
+
+    harness
+        .dispatch(Job::Unlock {
+            passphrase: "secret123".into(),
+        })
+        .expect("解锁应成功");
+    assert!(
+        !contacted.load(Ordering::SeqCst),
+        "未開啟自动同步时不应连上 WebDAV"
+    );
+}
+
 #[test]
 fn sync_now_reports_a_conflict_when_the_upload_is_rejected() {
     let mut harness = Harness::new(|_| Ok(html("")));
@@ -8156,6 +8794,7 @@ fn sync_now_conflicts_when_the_local_file_changes_after_evaluation() {
             crate::sync::config::FileRecord {
                 version: Some("c0".to_owned()),
                 etag: Some("\"c0\"".to_owned()),
+                last_modified: None,
                 hash: Some(cred_hash),
             },
         )
@@ -8168,6 +8807,7 @@ fn sync_now_conflicts_when_the_local_file_changes_after_evaluation() {
             crate::sync::config::FileRecord {
                 version: Some("t0".to_owned()),
                 etag: Some("\"t0\"".to_owned()),
+                last_modified: None,
                 hash: None,
             },
         )
@@ -8560,4 +9200,251 @@ fn an_unreadable_sync_file_is_reported_and_can_still_be_cleared() {
     let view = sync_state(&events).expect("应回报同步状态");
     assert!(!view.unavailable && !view.configured, "{view:?}");
     assert!(!sync_path.exists(), "清除后文件应删除");
+}
+
+/// 作業與測驗合併：測驗的狀態、作答次數與得分一併進到任務頁。
+///
+/// 三種樣本對應已交卷（1/3）、已交卷且次數用盡（3/3）與尚未開放（0/3）；
+/// 只有已交卷且分數已公布的測驗才會查成績摘要。
+#[test]
+fn homework_includes_exams_with_attempts_and_scores() {
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&urls);
+    let responder = move |request: &HttpRequest| {
+        let url = request.url.clone();
+        seen.lock().expect("lock").push(url.clone());
+        if url.ends_with("/api/my-courses") {
+            return Ok(json(serde_json::json!({ "courses": [
+                { "id": "1", "name": "编译原理", "semester": { "code": "2026-1" } },
+            ]})));
+        }
+        if url.ends_with("/user/index") {
+            return Ok(HttpResponse::new(
+                200,
+                "https://lms.xjtu.edu.cn/user/index",
+                USER_PAGE.as_bytes(),
+            ));
+        }
+        if url.ends_with("/courses/1/activities") {
+            return Ok(json(serde_json::json!({ "activities": [
+                { "id": "11", "type": "homework", "title": "作业A",
+                  "end_time": "2099-12-31 23:59:59", "submit_by_group": false },
+            ]})));
+        }
+        if url.ends_with("/courses/1/exams") {
+            return Ok(json(serde_json::json!({ "exams": [
+                { "id": "31979", "type": "exam", "title": "第 1 次测验",
+                  "start_time": "2026-10-16T10:00:00Z", "end_time": "2099-12-20T15:59:00Z",
+                  "is_started": true, "is_closed": false, "published": true,
+                  "submit_times": 3, "exam_submissions": [101],
+                  "is_announce_score_time_passed": true },
+                { "id": "32603", "type": "exam", "title": "第 2 次测验",
+                  "start_time": "2026-10-23T10:00:00Z", "end_time": "2099-12-20T15:59:00Z",
+                  "is_started": true, "is_closed": false, "published": true,
+                  "submit_times": 3, "exam_submissions": [201, 202, 203],
+                  "is_announce_score_time_passed": true },
+                { "id": "36062", "type": "exam", "title": "第 3 次测验",
+                  "start_time": "2099-12-11T10:00:00Z", "end_time": "2099-12-27T15:59:00Z",
+                  "is_started": false, "is_closed": false, "published": true,
+                  "submit_times": 3, "exam_submissions": [],
+                  "is_announce_score_time_passed": true },
+            ]})));
+        }
+        if url.ends_with("/api/activities/11") {
+            return Ok(json(serde_json::json!({ "id": "11", "type": "homework",
+                "title": "作业A", "end_time": "2099-12-31 23:59:59",
+                "submit_by_group": false, "user_submit_count": 0 })));
+        }
+        if url.contains("/submission_list") {
+            return Ok(json(serde_json::json!({ "list": [] })));
+        }
+        if url.ends_with("/api/exams/31979/submissions") {
+            return Ok(json(serde_json::json!({
+                "exam_score": 100.0,
+                "submissions": [{ "submitted_at": "2026-11-01T10:00:00Z" }]
+            })));
+        }
+        if url.ends_with("/api/exams/32603/submissions") {
+            return Ok(json(serde_json::json!({
+                "exam_score": 94.0,
+                "submissions": [{ "submitted_at": "2026-11-02T10:00:00Z" }]
+            })));
+        }
+        panic!("未预期的请求：{url}");
+    };
+
+    let mut harness = Harness::new_raw(responder);
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    harness.login_lms_only();
+    harness.worker.config.homework_term = Some("2026-2027-1".to_owned());
+
+    harness
+        .dispatch(Job::LoadHomework { force: false })
+        .expect("作业与测验加载应当成功");
+
+    let updates = homework_updates(&mut harness);
+    let last = updates.last().expect("最终更新");
+    assert_eq!(last.items.len(), 4, "一项作业与三项测验：{:#?}", last.items);
+
+    let find = |id: &str| {
+        last.items
+            .iter()
+            .find(|item| item.activity_id == id)
+            .unwrap_or_else(|| panic!("缺少 {id}：{:#?}", last.items))
+    };
+
+    let first = find("31979");
+    assert_eq!(first.kind(), HomeworkKind::Exam);
+    assert_eq!(first.state, HomeworkState::Completed);
+    assert_eq!(
+        first.details.exam.as_ref().map(ExamDetails::attempts_label),
+        Some("1/3".to_owned())
+    );
+    assert_eq!(first.details.score, Some(100.0), "已公布的分數應帶入");
+
+    let exhausted = find("32603");
+    assert_eq!(exhausted.state, HomeworkState::Completed);
+    assert_eq!(
+        exhausted
+            .details
+            .exam
+            .as_ref()
+            .map(ExamDetails::attempts_label),
+        Some("3/3".to_owned())
+    );
+    assert_eq!(exhausted.details.score, Some(94.0));
+
+    let upcoming = find("36062");
+    assert_eq!(upcoming.state, HomeworkState::Upcoming);
+    assert_eq!(upcoming.state_label(), "未开放");
+    assert_eq!(upcoming.details.score, None);
+
+    assert_eq!(find("11").kind(), HomeworkKind::Homework);
+
+    let seen = urls.lock().expect("lock").clone();
+    let submissions = |id: &str| {
+        seen.iter()
+            .filter(|url| url.ends_with(&format!("/api/exams/{id}/submissions")))
+            .count()
+    };
+    assert_eq!(
+        submissions("31979"),
+        1,
+        "已交卷的測驗應查一次成績：{seen:?}"
+    );
+    assert_eq!(submissions("32603"), 1, "次數用盡的測驗仍應顯示分數");
+    assert_eq!(submissions("36062"), 0, "未交卷的測驗不必查成績");
+}
+
+/// 已交次數讀不到時不得猜成零次：狀態保持「待核实」並附上原因。
+#[test]
+fn exam_without_attempt_count_stays_unknown_with_reason() {
+    let responder = |request: &HttpRequest| {
+        let url = &request.url;
+        if url.ends_with("/api/my-courses") {
+            return Ok(json(serde_json::json!({ "courses": [
+                { "id": "1", "name": "编译原理", "semester": { "code": "2026-1" } },
+            ]})));
+        }
+        if url.ends_with("/courses/1/activities") {
+            return Ok(json(serde_json::json!({ "activities": [] })));
+        }
+        if url.ends_with("/courses/1/exams") {
+            return Ok(json(serde_json::json!({ "exams": [
+                { "id": "1", "type": "exam", "title": "次数缺失",
+                  "end_time": "2099-12-20T15:59:00Z", "submit_times": 3 },
+            ]})));
+        }
+        panic!("未预期的请求：{url}");
+    };
+    let mut harness = Harness::new_raw(responder);
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    harness.login_lms_only();
+    harness.worker.config.homework_term = Some("2026-2027-1".to_owned());
+
+    harness
+        .dispatch(Job::LoadHomework { force: false })
+        .expect("加载");
+
+    let updates = homework_updates(&mut harness);
+    let last = updates.last().expect("最终更新");
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(last.items[0].state, HomeworkState::Unknown);
+    assert!(
+        last.items[0]
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("答题次数")),
+        "应说明无法确认的原因：{:?}",
+        last.items[0].note
+    );
+}
+
+/// 思源學堂活動頁把同門課程的測驗合併進來，並以「测验」分組呈現。
+#[test]
+fn activities_page_merges_course_exams() {
+    let responder = |request: &HttpRequest| {
+        let url = &request.url;
+        if url.ends_with("/courses/1/activities") {
+            return Ok(json(serde_json::json!({ "activities": [
+                { "id": "11", "type": "homework", "title": "作业A" },
+            ]})));
+        }
+        if url.ends_with("/courses/1/exams") {
+            return Ok(json(serde_json::json!({ "exams": [
+                { "id": "21", "type": "exam", "title": "测验A",
+                  "submit_times": 3, "exam_submissions": [1] },
+            ]})));
+        }
+        panic!("未预期的请求：{url}");
+    };
+    let mut harness = Harness::new_raw(responder);
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    harness.login_lms_only();
+
+    harness
+        .dispatch(Job::LoadActivities {
+            course_id: "1".to_owned(),
+            force: false,
+        })
+        .expect("加载课程内容");
+
+    let events = harness.drain_events();
+    let activities = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Activities { activities, .. } => Some(activities.clone()),
+            _ => None,
+        })
+        .expect("应回报活动列表");
+    assert_eq!(activities.len(), 2);
+    assert!(activities.iter().any(|item| item.id == "21"
+        && item.kind() == lms::ActivityKind::Exam
+        && item.attempts_used() == Some(1)));
+}
+
+/// 測驗的開啟網址以實際抓包確認的前端路由為準。
+#[test]
+fn opening_an_exam_uses_the_course_exam_route() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "old-password"));
+    harness.login_lms_only();
+
+    harness
+        .dispatch(Job::OpenActivity {
+            activity_id: "31979".to_owned(),
+            course_id: Some("34883".to_owned()),
+            kind: lms::ActivityKind::Exam,
+        })
+        .expect("打开测验");
+
+    let events = harness.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::OpenUrl(url)
+                if url == "https://lms.xjtu.edu.cn/course/34883/learning-activity#/exam/31979"
+        )),
+        "应开启测验页面：{events:?}"
+    );
 }

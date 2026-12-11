@@ -8,7 +8,7 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 
 use crate::domain::activity::ActivityGroup;
 use crate::domain::course_list::{self, CourseRow};
-use crate::model::ActivityDetailView;
+use crate::model::{ActivityDetailView, ExamDetailView};
 use crate::sites::lms::{ActivityKind, LmsActivity};
 use crate::text::fit_display;
 use crate::tone::Tone;
@@ -19,8 +19,8 @@ use crate::tui::ui::render_list;
 use super::columns::{GROUP_WIDTH, RowColumns, RowNeeds, activity_columns, activity_min_row_width};
 use super::{
     deadline_cell, deadline_label, deadline_list_label, empty, empty_note, group_label,
-    panel_width, push_description, push_wrapped, row_width, scrolled_panel, submission_time_label,
-    title_suffix, too_narrow,
+    panel_width, push_description, push_wrapped, row_width, score_label, scrolled_panel,
+    submission_time_label, title_suffix, too_narrow,
 };
 
 /// 詳情面板最多列出的提交記錄筆數（總數仍顯示於摘要行）。
@@ -109,7 +109,14 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
             app.lms.detail_scroll.clear();
             let title = app.lms.detail.ready().map_or_else(
                 || "活动详情".to_owned(),
-                |detail| format!("活动详情 · {}", detail.title),
+                |detail| {
+                    let label = if detail.kind == ActivityKind::Exam {
+                        "测验详情"
+                    } else {
+                        "活动详情"
+                    };
+                    format!("{label} · {}", detail.title)
+                },
             );
             match app.lms.detail.ready() {
                 None => empty(
@@ -181,7 +188,7 @@ fn render_course_list(
     *state.offset_mut() = visual.offset();
 }
 
-/// 活動列：類型／標題／截止時間／（小组）。
+/// 活動列：類型／標題／截止時間／（小组或作答次數）。
 fn activity_item(activity: &LmsActivity, columns: RowColumns) -> ListItem<'static> {
     let deadline = deadline_list_label(activity.end_time.as_deref(), columns.compact);
     let mut spans = vec![
@@ -196,12 +203,28 @@ fn activity_item(activity: &LmsActivity, columns: RowColumns) -> ListItem<'stati
         Span::styled(deadline_cell(&deadline, columns), THEME.muted_style()),
     ];
     if columns.group {
+        let tail = if activity.kind() == ActivityKind::Exam {
+            exam_attempts_label(activity)
+        } else {
+            group_label(activity.submit_by_group).to_owned()
+        };
         spans.push(Span::styled(
-            fit_display(group_label(activity.submit_by_group), GROUP_WIDTH),
+            fit_display(&tail, GROUP_WIDTH),
             THEME.muted_style(),
         ));
     }
     ListItem::new(Line::from(spans))
+}
+
+/// 測驗作答次數（`1/3`）；讀不到的一側以 `?` 表示。
+fn exam_attempts_label(activity: &LmsActivity) -> String {
+    let used = activity
+        .attempts_used()
+        .map_or_else(|| "?".to_owned(), |value| value.to_string());
+    let max = activity
+        .attempts_max()
+        .map_or_else(|| "?".to_owned(), |value| value.to_string());
+    format!("{used}/{max}")
 }
 
 /// 活動分組標籤列（顯示各組計數，並以目前分組高亮）。
@@ -257,6 +280,57 @@ fn activity_list(
     frame.render_stateful_widget(list, list_area, state);
 }
 
+/// 測驗詳情：開放時間、作答次數、得分與最近交卷時間。
+fn push_exam_detail_lines(lines: &mut Vec<Line<'static>>, exam: &ExamDetailView, width: usize) {
+    if exam.start_time.is_some() {
+        push_wrapped(
+            lines,
+            format!("开放：{}", deadline_label(exam.start_time.as_deref())),
+            THEME.muted_style(),
+            width,
+        );
+    }
+    let used = exam
+        .attempts_used
+        .map_or_else(|| "?".to_owned(), |value| value.to_string());
+    let max = exam
+        .attempts_max
+        .map_or_else(|| "?".to_owned(), |value| value.to_string());
+    let left = match (exam.attempts_used, exam.attempts_max) {
+        (Some(used), Some(max)) => Some(max.saturating_sub(used)),
+        _ => None,
+    };
+    let attempts = match left {
+        Some(0) => format!("{used}/{max}（已用完，无法再次作答）"),
+        Some(left) => format!("{used}/{max}（还可作答 {left} 次）"),
+        None => format!("{used}/{max}"),
+    };
+    push_wrapped(
+        lines,
+        format!("答题次数：{attempts}"),
+        THEME.muted_style(),
+        width,
+    );
+    if let Some(score) = exam.score {
+        push_wrapped(
+            lines,
+            format!("得分：{} 分", score_label(score)),
+            THEME.status_style(Tone::Success),
+            width,
+        );
+    } else if exam.score_announced == Some(false) {
+        push_wrapped(lines, "得分：尚未公布", THEME.muted_style(), width);
+    }
+    if let Some(at) = exam.latest_submitted_at.as_deref() {
+        push_wrapped(
+            lines,
+            format!("最近交卷：{}", submission_time_label(Some(at))),
+            THEME.muted_style(),
+            width,
+        );
+    }
+}
+
 /// 活動詳情內容（已依面板寬度換行）。
 fn detail_lines(detail: &ActivityDetailView, width: usize) -> Vec<Line<'static>> {
     let mut meta = format!(
@@ -274,6 +348,14 @@ fn detail_lines(detail: &ActivityDetailView, width: usize) -> Vec<Line<'static>>
             }
         ));
     }
+    if let Some(limit) = detail
+        .exam
+        .as_ref()
+        .filter(|_| detail.kind == ActivityKind::Exam)
+        .and_then(|exam| exam.limit_minutes)
+    {
+        meta.push_str(&format!("　限时 {limit} 分钟"));
+    }
 
     let mut lines = Vec::new();
     push_wrapped(
@@ -283,6 +365,12 @@ fn detail_lines(detail: &ActivityDetailView, width: usize) -> Vec<Line<'static>>
         width,
     );
     push_wrapped(&mut lines, meta, THEME.muted_style(), width);
+
+    if detail.kind == ActivityKind::Exam
+        && let Some(exam) = &detail.exam
+    {
+        push_exam_detail_lines(&mut lines, exam, width);
+    }
 
     // 活動說明（作業／資料說明、頁面正文）；沒有可顯示內容時整個區塊不顯示。
     if let Some(description) = &detail.description {

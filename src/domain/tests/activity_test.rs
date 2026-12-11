@@ -19,6 +19,7 @@ fn activity(id: &str, kind: &str, start: Option<&str>, end: Option<&str>) -> Lms
         uploads: Vec::new(),
         user_submit_count: None,
         published: None,
+        ..LmsActivity::default()
     }
 }
 
@@ -37,6 +38,10 @@ fn groups_cover_every_activity_kind() {
         ActivityGroup::Homework
     );
     assert_eq!(
+        ActivityGroup::from_kind(ActivityKind::Exam),
+        ActivityGroup::Exam
+    );
+    assert_eq!(
         ActivityGroup::from_kind(ActivityKind::Material),
         ActivityGroup::Material
     );
@@ -50,8 +55,10 @@ fn groups_cover_every_activity_kind() {
 fn groups_cycle_in_display_order() {
     assert_eq!(ActivityGroup::LectureLive.previous(), ActivityGroup::Other);
     assert_eq!(ActivityGroup::Other.next(), ActivityGroup::LectureLive);
-    assert_eq!(ActivityGroup::Homework.next(), ActivityGroup::Material);
+    assert_eq!(ActivityGroup::Homework.next(), ActivityGroup::Exam);
+    assert_eq!(ActivityGroup::Exam.next(), ActivityGroup::Material);
     assert_eq!(ActivityGroup::Homework.previous(), ActivityGroup::Lesson);
+    assert_eq!(ActivityGroup::Exam.previous(), ActivityGroup::Homework);
 }
 
 #[test]
@@ -118,6 +125,7 @@ fn counts_items_in_display_order() {
         activity("1", "lecture_live", None, None),
         activity("2", "homework", None, None),
         activity("3", "homework", None, None),
+        activity("5", "exam", None, None),
         activity("4", "unknown", None, None),
     ];
 
@@ -131,6 +139,7 @@ fn counts_items_in_display_order() {
             ("直播", 1),
             ("课程内容", 0),
             ("作业", 2),
+            ("测验", 1),
             ("资料", 0),
             ("其他", 1)
         ]

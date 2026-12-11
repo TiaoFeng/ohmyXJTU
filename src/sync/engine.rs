@@ -53,12 +53,20 @@ pub(crate) fn plan(local_changed: bool, remote_changed: bool) -> Plan {
 /// 「遠端不存在」需要獨立回報，因為上傳的前置條件取決於它：遠端**確認不存在**
 /// 時應帶 `If-None-Match: *`（避免與其他裝置的首次建立互撞），而「遠端存在但
 /// 沒有 `ETag`」只能無條件覆寫。這個區別在只看 [`Plan::Push`] 時會遺失。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Evaluation {
     /// 三方比對後的計畫。
     pub plan: Plan,
     /// 遠端是否確實不存在（`HEAD` 回 `404`／`409`／`410`）。
     pub remote_absent: bool,
+    /// 診斷用：本機檔案相對上次同步記錄是否已變更。
+    pub local_changed: bool,
+    /// 診斷用：遠端相對上次同步記錄是否已變更。
+    pub remote_changed: bool,
+    /// 診斷用：遠端目前的正規化 `ETag`。
+    pub remote_etag: Option<String>,
+    /// 診斷用：遠端目前的 `Last-Modified`。
+    pub remote_last_modified: Option<String>,
 }
 
 impl Evaluation {
@@ -100,14 +108,30 @@ fn local_differs(local: Option<&[u8]>, record: &FileRecord) -> bool {
 /// 時整個同步就成了 [`Plan::Noop`]——「立即同步」回報成功卻什麼都沒上傳，
 /// 使用者換伺服器或雲端檔案被刪除後都會踩到。
 fn remote_differs(remote: &RemoteMeta, record: &FileRecord) -> bool {
-    match (remote_version(remote), &record.version) {
-        (Some(current), Some(previous)) => current != previous.as_str(),
-        // 遠端有內容而上次沒有版本記錄（首次同步）：有檔案即有變更。
-        (Some(_), None) => remote.exists,
-        // 上次有版本、現在遠端不存在：被刪除。
-        (None, Some(_)) => !remote.exists,
-        // 兩邊都沒有版本可比（伺服器不回 `ETag`／`Last-Modified`）：無法偵測。
-        (None, None) => false,
+    if !remote.exists {
+        // 遠端檔案不見了：上次有記錄就代表狀態與上次不同（要由本機補回）。
+        return record.version.is_some() || record.last_modified.is_some();
+    }
+    // 同源優先：兩邊都有 ETag 就只比 ETag（內容識別最可靠；時間戳只有秒級
+    // 精度，同一秒內的變更可能漏掉）。伺服器在 HEAD 不回 ETag 時（堅果雲），
+    // 退回兩邊都有的 Last-Modified，而不是拿 ETag 去比時間戳。
+    if let (Some(current), Some(previous)) = (&remote.etag, &record.version) {
+        return current != previous;
+    }
+    // 遠端有 ETag 而記錄沒有 ETag 基準（例如第二台裝置剛設定好同步、記錄全
+    // 空）：無法證明遠端未變更，保守視為已變更一次。少了這道守衛，ETag-only
+    // 的伺服器會讓本機變更直接判為 Push 並無條件覆寫雲端。動作後
+    // `record_from` 會補上 ETag，之後即收斂。
+    if remote.etag.is_some() && record.version.is_none() {
+        return true;
+    }
+    match (&remote.last_modified, &record.last_modified) {
+        (Some(current), Some(previous)) => current != previous,
+        // 遠端有時間戳而記錄沒有（舊格式或缺欄位）：保守視為已變更一次，
+        // 動作後記錄會補齊，下一次比對即收斂。
+        (Some(_), None) => true,
+        // 伺服器什麼版本都不給：無法偵測（既有已知限制）。
+        (None, _) => false,
     }
 }
 
@@ -145,30 +169,72 @@ pub(crate) fn evaluate(
     Ok(Evaluation {
         plan,
         remote_absent: !remote.exists,
+        local_changed,
+        remote_changed,
+        remote_etag: remote.etag.clone(),
+        remote_last_modified: remote.last_modified.clone(),
     })
 }
 
-/// 下載遠端檔案覆蓋本機，回傳新的同步記錄；遠端缺此檔時回 `None`。
+/// 一次下載的結果。
+pub(crate) struct Pulled {
+    /// 新的同步記錄。
+    pub record: FileRecord,
+    /// 是否真的覆寫了本機檔案（內容相同時不寫、不留備份）。
+    pub overwritten: bool,
+}
+
+/// 下載遠端檔案內容與中介資料，但**不寫入本機**；遠端缺此檔時回 `None`。
 ///
-/// 覆寫前先把本機上一份內容保留為 `.bak`（見 [`crate::io::backup_private`]）：
-/// 遠端內容通過的只是結構檢查，是否能以目前口令解開要等下一次解鎖才知道；
-/// 備份讓「下載到解不開的檔案」仍有本機恢復途徑。解鎖成功後由存儲清理。
-pub(crate) fn pull(
-    webdav: &WebDav,
-    file: SyncFile,
-    local_path: &Path,
-) -> AppResult<Option<FileRecord>> {
+/// 與 [`commit_pull`] 分開，供「先驗證再覆寫」的呼叫端（解鎖前的同步）使用：
+/// 內容可以先以口令驗證，確認解得開之後才落盤。
+pub(crate) fn fetch(webdav: &WebDav, file: SyncFile) -> AppResult<Option<(Vec<u8>, RemoteMeta)>> {
     let Some((bytes, meta)) = webdav.get(file.remote_name())? else {
         return Ok(None);
     };
     ensure_container(file, &bytes)?;
-    io::backup_private(local_path)?;
-    io::write_private_atomic(local_path, &bytes)?;
-    Ok(Some(FileRecord {
-        version: remote_version(&meta).map(str::to_owned),
-        etag: meta.if_match.clone(),
-        hash: Some(fingerprint(&bytes)),
-    }))
+    Ok(Some((bytes, meta)))
+}
+
+/// 把已下載的內容寫入本機（覆寫前保留備份），回傳新的同步記錄。
+///
+/// 覆寫前先把本機上一份內容保留為 `.bak`（見 [`crate::io::backup_private`]）：
+/// 遠端內容通過的只是結構檢查，是否能以目前口令解開要等下一次解鎖才知道；
+/// 備份讓「下載到解不開的檔案」仍有本機恢復途徑。解鎖成功後由存儲清理。
+///
+/// 內容與本機完全相同時不覆寫：覆寫沒有帶來任何資料變更，卻會讓呼叫端被迫
+/// 重新鎖定與解鎖（見 [`Pulled::overwritten`]）。記錄仍會更新。
+pub(crate) fn commit_pull(
+    webdav: &WebDav,
+    file: SyncFile,
+    local_path: &Path,
+    bytes: &[u8],
+    meta: &RemoteMeta,
+) -> AppResult<Pulled> {
+    let identical = read_local(local_path)?.as_deref() == Some(bytes);
+    if !identical {
+        io::backup_private(local_path)?;
+        io::write_private_atomic(local_path, bytes)?;
+    }
+    Ok(Pulled {
+        record: record_from(webdav, file, meta, Some(fingerprint(bytes))),
+        overwritten: !identical,
+    })
+}
+
+/// 下載遠端檔案覆蓋本機，回傳結果；遠端缺此檔時回 `None`。
+///
+/// 不做口令驗證：會中的下載沒有口令可用，內容能否解開由下一次解鎖驗證
+///（失敗時 `.bak` 仍保留）。解鎖前的同步請改用 [`fetch`] 加 [`commit_pull`]。
+pub(crate) fn pull(
+    webdav: &WebDav,
+    file: SyncFile,
+    local_path: &Path,
+) -> AppResult<Option<Pulled>> {
+    let Some((bytes, meta)) = fetch(webdav, file)? else {
+        return Ok(None);
+    };
+    commit_pull(webdav, file, local_path, &bytes, &meta).map(Some)
 }
 
 /// 上傳本機檔案覆蓋遠端，回傳新的同步記錄。
@@ -189,19 +255,8 @@ pub(crate) fn push(
             file.remote_name()
         )));
     };
-    let name = file.remote_name();
-    let meta = webdav.put(name, &bytes, precondition)?;
-    // 伺服器未在 PUT 回應提供版本時，補做一次 HEAD 取得權威版本。
-    let meta = if remote_version(&meta).is_none() {
-        webdav.head(name)?
-    } else {
-        meta
-    };
-    Ok(FileRecord {
-        version: remote_version(&meta).map(str::to_owned),
-        etag: meta.if_match.clone(),
-        hash: Some(fingerprint(&bytes)),
-    })
+    let meta = webdav.put(file.remote_name(), &bytes, precondition)?;
+    Ok(record_from(webdav, file, &meta, Some(fingerprint(&bytes))))
 }
 
 /// 導入：下載全部遠端檔案覆寫本機，回傳各檔案的同步記錄。
@@ -248,11 +303,7 @@ pub(crate) fn import(
         staged.commit()?;
         records.push((
             *file,
-            FileRecord {
-                version: remote_version(meta).map(str::to_owned),
-                etag: meta.if_match.clone(),
-                hash: Some(fingerprint(bytes)),
-            },
+            record_from(webdav, *file, meta, Some(fingerprint(bytes))),
         ));
     }
     Ok(records)
@@ -282,9 +333,31 @@ fn read_local(path: &Path) -> AppResult<Option<Vec<u8>>> {
     }
 }
 
-/// 取出遠端版本識別：優先用 `ETag`，否則退回 `Last-Modified`。
-fn remote_version(meta: &RemoteMeta) -> Option<&str> {
-    meta.etag.as_deref().or(meta.last_modified.as_deref())
+/// 由動作回應的中介資料建立同步記錄；缺 `ETag` 或 `Last-Modified` 時以 HEAD 補齊。
+///
+/// 記錄必須反映「下一次評估時 HEAD 會看到的東西」：只存 PUT／GET 當下的版本
+/// 再與之後的 HEAD 比較，來源不同就永遠不相等（見 [`remote_differs`]）。
+/// HEAD 失敗不影響已完成的傳輸：退回目前拿到的資訊，下次同步會再收斂。
+fn record_from(
+    webdav: &WebDav,
+    file: SyncFile,
+    meta: &RemoteMeta,
+    hash: Option<String>,
+) -> FileRecord {
+    let mut meta = meta.clone();
+    if (meta.etag.is_none() || meta.last_modified.is_none())
+        && let Ok(head) = webdav.head(file.remote_name())
+    {
+        meta.etag = meta.etag.or(head.etag);
+        meta.last_modified = meta.last_modified.or(head.last_modified);
+        meta.if_match = meta.if_match.or(head.if_match);
+    }
+    FileRecord {
+        version: meta.etag,
+        etag: meta.if_match,
+        last_modified: meta.last_modified,
+        hash,
+    }
 }
 
 #[cfg(test)]

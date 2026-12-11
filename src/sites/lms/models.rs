@@ -7,8 +7,8 @@ use serde::Deserialize;
 
 use super::super::{
     lenient_array, lenient_bool, optional_f64_lenient, optional_string_lenient,
-    optional_string_or_number, optional_string_or_number_lenient, optional_u64_lenient,
-    string_lenient, string_or_number,
+    optional_string_or_number, optional_string_or_number_lenient, optional_u32_lenient,
+    optional_u64_lenient, string_lenient, string_or_number,
 };
 use super::html;
 
@@ -23,6 +23,8 @@ pub enum ActivityKind {
     Lesson,
     /// 直播。
     LectureLive,
+    /// 線上測驗（`/api/courses/{id}/exams` 回傳的項目）。
+    Exam,
     /// 其他或未知類型。
     #[default]
     Unknown,
@@ -36,6 +38,7 @@ impl ActivityKind {
             "material" => Self::Material,
             "lesson" => Self::Lesson,
             "lecture_live" => Self::LectureLive,
+            "exam" => Self::Exam,
             _ => Self::Unknown,
         }
     }
@@ -47,6 +50,7 @@ impl ActivityKind {
             Self::Material => "资料",
             Self::Lesson => "课程内容",
             Self::LectureLive => "直播",
+            Self::Exam => "测验",
             Self::Unknown => "其他",
         }
     }
@@ -264,7 +268,7 @@ impl ActivityContent {
 /// 作業從任務頁消失（清單）或讓該課程的作業全部退回「待核实」（詳情）。伺服器
 /// 對這些欄位的型別並不穩定（布林出現過 `0`／`"true"`，文字出現過數字），
 /// 型別異常時只應損失該欄位。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct LmsActivity {
     /// 活動識別碼。
     #[serde(deserialize_with = "string_or_number")]
@@ -326,12 +330,53 @@ pub struct LmsActivity {
     /// 是否已發布。
     #[serde(default, deserialize_with = "lenient_bool")]
     pub published: Option<bool>,
+    /// 測驗已交次數（清單回應的 `exam_submissions`；內容是提交識別碼陣列，長度即次數）。
+    ///
+    /// 只有測驗才有此欄位；`Some(0)` 是「確實還沒交」，`None` 是「無法確認」，
+    /// 兩者不可混為一談（見 [`Self::attempts_used`]）。
+    #[serde(default, deserialize_with = "exam_attempts")]
+    pub exam_submissions: Option<u32>,
+    /// 測驗已交次數（詳情回應的 `submitted_times`）。
+    #[serde(default, deserialize_with = "optional_u32_lenient")]
+    pub submitted_times: Option<u32>,
+    /// 測驗允許的交卷次數（`submit_times`）。
+    #[serde(default, deserialize_with = "optional_u32_lenient")]
+    pub submit_times: Option<u32>,
+    /// 測驗是否已開始。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub is_started: Option<bool>,
+    /// 測驗是否已（被教師）關閉。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub is_closed: Option<bool>,
+    /// 測驗限時（分鐘）。
+    #[serde(default, deserialize_with = "optional_u64_lenient")]
+    pub limit_time: Option<u64>,
+    /// 測驗分數是否已公布。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub is_announce_score_time_passed: Option<bool>,
+    /// 測驗是否為練習模式。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub is_practice_mode: Option<bool>,
 }
 
 impl LmsActivity {
     /// 活動類型。
     pub fn kind(&self) -> ActivityKind {
         ActivityKind::from_server(&self.kind)
+    }
+
+    /// 測驗已交次數。
+    ///
+    /// 清單回應只給 `exam_submissions`（提交識別碼陣列），詳情回應只給
+    /// `submitted_times`（數字）；兩者都缺時回 `None`，代表無法確認，呼叫端
+    /// 必須維持「待核实」而不是當成零次。
+    pub fn attempts_used(&self) -> Option<u32> {
+        self.exam_submissions.or(self.submitted_times)
+    }
+
+    /// 測驗允許的交卷次數（`submit_times`）。
+    pub fn attempts_max(&self) -> Option<u32> {
+        self.submit_times
     }
 
     /// 標題（缺欄位時以型別代替）。
@@ -634,4 +679,108 @@ pub struct LmsMakeUpRecord {
     /// 最後更新時間（供診斷，不參與判定）。
     #[serde(default, deserialize_with = "optional_string_lenient")]
     pub last_updated_time: Option<String>,
+}
+
+/// 測驗成績摘要（`/api/exams/{id}/submissions`）。
+///
+/// 只取出顯示所需的分數與最近交卷時間：回應中的 `examinee_id`、`exam_id` 等
+/// 身分欄位一律不解析、不保留。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LmsExamSummary {
+    /// 測驗分數：教師評定的最終分數優先，其次為依 `score_rule` 匯總的分數。
+    pub score: Option<f64>,
+    /// 最近一次交卷時間（多為沒有時區的 ISO 字串，僅供顯示）。
+    pub latest_submitted_at: Option<String>,
+    /// 解析失敗而被跳過的答卷數（[`crate::sites::parse_lenient`] 的契約）。
+    pub skipped: usize,
+}
+
+impl LmsExamSummary {
+    /// 由 `/api/exams/{id}/submissions` 的回應組出摘要。
+    ///
+    /// 分數欄位的型別並不統一（數字、數字字串、`null`），一律以寬容規則讀取；
+    /// 個別答卷解析失敗只影響「最近交卷時間」，不影響已讀到的分數。
+    pub fn from_response(value: &serde_json::Value) -> Self {
+        let score = ["exam_final_score", "exam_score"]
+            .into_iter()
+            .find_map(|key| value.get(key).and_then(number_from_value));
+        let mut latest: Option<String> = None;
+        let mut skipped = 0_usize;
+        match value
+            .get("submissions")
+            .and_then(serde_json::Value::as_array)
+        {
+            Some(items) => {
+                for item in items {
+                    let parsed = serde_json::from_value::<LmsExamSubmission>(item.clone());
+                    match parsed {
+                        Ok(submission) => {
+                            let at = submission.timestamp().map(str::to_owned);
+                            if at.as_deref() > latest.as_deref() {
+                                latest = at;
+                            }
+                        }
+                        Err(_) => skipped += 1,
+                    }
+                }
+            }
+            None => skipped = 0,
+        }
+        Self {
+            score,
+            latest_submitted_at: latest,
+            skipped,
+        }
+    }
+}
+
+/// 一筆測驗答卷（只保留時間，供摘要顯示）。
+///
+/// 與作業提交記錄分開定義：測驗答卷沒有附件、版本與補交概念，逐欄位比照作業的
+/// [`LmsSubmission`] 只會帶來誤用。
+#[derive(Debug, Clone, Deserialize)]
+struct LmsExamSubmission {
+    /// 交卷時間。
+    #[serde(default, deserialize_with = "optional_string_lenient")]
+    submitted_at: Option<String>,
+    /// 建立時間。
+    #[serde(default, deserialize_with = "optional_string_lenient")]
+    created_at: Option<String>,
+}
+
+impl LmsExamSubmission {
+    /// 顯示用的交卷時間（交卷時間優先，其次建立時間）。
+    fn timestamp(&self) -> Option<&str> {
+        self.submitted_at
+            .as_deref()
+            .or(self.created_at.as_deref())
+            .filter(|value| !value.trim().is_empty())
+    }
+}
+
+/// JSON 數值（數字或可解析的數字字串）轉 `f64`。
+fn number_from_value(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// 測驗已交次數：清單回應以提交識別碼陣列表示，陣列長度即次數。
+///
+/// `Some(0)`（空陣列）是「還沒交」，與缺欄位的 `None`（無法確認）不同。
+fn exam_attempts<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Array(items)) => u32::try_from(items.len()).ok(),
+        Some(serde_json::Value::Number(number)) => number
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok()),
+        Some(serde_json::Value::String(text)) => text.trim().parse::<u32>().ok(),
+        _ => None,
+    })
 }

@@ -1,9 +1,9 @@
-//! 任務頁：自訂義任務與思源學堂作業的合併清單（未完成／已完成／待核实三分組）。
+//! 任務頁：自訂義任務與思源學堂作業／測驗的合併清單（未完成／已完成／待核实三分組）。
 //!
 //! 預設排序（`SortMode::Default`）下，分組內先顯示「任务」段（使用者自己新增
-//! 的），再顯示「作业」段（思源學堂），兩段之間留一列空白；分段標題以強調色
-//! （粉）呈現，不分深淺灰。切到優先級或截止時間排序時沒有分段標題，任務與
-//! 作業混合排列（見 `App::task_page_entries`）。
+//! 的），再顯示「作业与测验」段（思源學堂），兩段之間留一列空白；分段標題以
+//! 強調色（粉）呈現，不分深淺灰。切到優先級或截止時間排序時沒有分段標題，
+//! 任務與作業／測驗混合排列（見 `App::task_page_entries`）。
 //!
 //! 不論哪種排序，任務與作業都共用同一組欄位骸架、同一組選取索引與同一個
 //! 詳情面板。
@@ -244,12 +244,12 @@ fn empty_homework(frame: &mut Frame, area: Rect, title: &str, app: &App) {
             .ready()
             .is_some_and(|data| data.items.is_empty())
     {
-        "本学期暂无作业；按 ^a 可添加自定义任务".to_owned()
+        "本学期暂无作业或测验；按 ^a 可添加自定义任务".to_owned()
     } else {
         match app.homework_group {
-            HomeworkGroup::Unfinished => "没有未完成的作业或任务",
-            HomeworkGroup::Completed => "没有已完成的作业或任务",
-            HomeworkGroup::Unknown => "没有待核实的作业",
+            HomeworkGroup::Unfinished => "没有未完成的作业、测验或任务",
+            HomeworkGroup::Completed => "没有已完成的作业、测验或任务",
+            HomeworkGroup::Unknown => "没有待核实的作业或测验",
         }
         .to_owned()
     };

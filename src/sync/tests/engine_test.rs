@@ -184,8 +184,12 @@ fn pull_writes_the_remote_content_and_keeps_a_backup() {
         b"local-old",
         "覆写前应保留上一份本机内容"
     );
-    assert_eq!(record.version.as_deref(), Some("v9"));
-    assert_eq!(record.hash.as_deref(), Some(fingerprint(&bytes).as_str()));
+    assert!(record.overwritten, "内容不同应覆写本机文件");
+    assert_eq!(record.record.version.as_deref(), Some("v9"));
+    assert_eq!(
+        record.record.hash.as_deref(),
+        Some(fingerprint(&bytes).as_str())
+    );
 }
 
 /// 備份建立失敗時不得覆寫：否則使用者仍可能失去唯一一份可用的本機檔案。
@@ -281,9 +285,14 @@ fn push_sends_local_content_and_records_the_version() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("tasks.vault");
     std::fs::write(&path, b"local-bytes").unwrap();
-    let (client, dav) = dav(vec![response(201, &[("ETag", "n1")], b"")]);
+    let (client, dav) = dav(vec![response(
+        201,
+        &[("ETag", "n1"), ("Last-Modified", "lm1")],
+        b"",
+    )]);
     let record = push(&dav, SyncFile::Tasks, &path, Precondition::Any).expect("上传应成功");
     assert_eq!(record.version.as_deref(), Some("n1"));
+    assert_eq!(record.last_modified.as_deref(), Some("lm1"));
 
     let request = client.last_request().expect("应有请求");
     assert_eq!(request.method, Method::Put);
@@ -294,7 +303,11 @@ fn push_sends_if_match_and_records_the_new_etag() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("tasks.vault");
     std::fs::write(&path, b"local-bytes").unwrap();
-    let (client, dav) = dav(vec![response(201, &[("ETag", "\"n2\"")], b"")]);
+    let (client, dav) = dav(vec![response(
+        201,
+        &[("ETag", "\"n2\""), ("Last-Modified", "lm2")],
+        b"",
+    )]);
     let record =
         push(&dav, SyncFile::Tasks, &path, Precondition::Match("\"n1\"")).expect("上传应成功");
     assert_eq!(record.version.as_deref(), Some("n2"));
@@ -302,6 +315,31 @@ fn push_sends_if_match_and_records_the_new_etag() {
 
     let request = client.last_request().expect("应有请求");
     assert_eq!(request.header_value("If-Match"), Some("\"n1\""));
+}
+
+/// PUT 回應缺 `Last-Modified` 時以 HEAD 補齊：記錄要反映下一次評估會看到的
+/// 版本，否則每次同步都會被判成「遠端又變了」。
+#[test]
+fn push_fills_a_missing_last_modified_from_head() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tasks.vault");
+    std::fs::write(&path, b"local-bytes").unwrap();
+    let client = Arc::new(FakeClient::with_responder(|request| match request.method {
+        Method::Put => Ok(response(201, &[("ETag", "n1")], b"")),
+        Method::Head => Ok(response(
+            200,
+            &[("ETag", "n1"), ("Last-Modified", "lm1")],
+            b"",
+        )),
+        _ => Err(AppError::network("unexpected request")),
+    }));
+    let dav = WebDav::new(client, "https://dav.example/dav", "u", "p");
+    let record = push(&dav, SyncFile::Tasks, &path, Precondition::Any).expect("上传应成功");
+    assert_eq!(
+        record.last_modified.as_deref(),
+        Some("lm1"),
+        "HEAD 的时间戳应补进记录"
+    );
 }
 
 #[test]
@@ -352,6 +390,7 @@ fn evaluate_reports_only_local_change_as_push() {
     let record = FileRecord {
         version: Some("v1".to_owned()),
         etag: None,
+        last_modified: None,
         hash: Some(fingerprint(b"older")),
     };
     let (_client, dav) = dav(vec![response(200, &[("ETag", "v1")], b"")]);
@@ -371,6 +410,7 @@ fn evaluate_reports_conflict_when_both_changed() {
     let record = FileRecord {
         version: Some("v1".to_owned()),
         etag: None,
+        last_modified: None,
         hash: Some(fingerprint(b"older")),
     };
     let (_client, dav) = dav(vec![response(200, &[("ETag", "v2")], b"")]);
@@ -391,13 +431,14 @@ fn evaluate_reports_the_diagnostic_inputs() {
     let record = FileRecord {
         version: Some("v1".to_owned()),
         etag: None,
+        last_modified: None,
         hash: Some(fingerprint(b"older")),
     };
     let (_client, dav) = dav(vec![response(200, &[("ETag", "v2")], b"")]);
     let evaluation = evaluate(&dav, SyncFile::Tasks, &path, &record).unwrap();
     assert!(evaluation.local_changed, "本机内容与记录不符应为已变更");
     assert!(evaluation.remote_changed, "远端版本与记录不符应为已变更");
-    assert_eq!(evaluation.remote_version.as_deref(), Some("v2"));
+    assert_eq!(evaluation.remote_etag.as_deref(), Some("v2"));
 }
 
 /// 遠端確認不存在時的 Push 要帶「必須不存在」條件；遠端存在則沿用上次 ETag。
@@ -423,6 +464,7 @@ fn evaluate_prefers_must_not_exist_only_when_the_remote_is_absent() {
     let record = FileRecord {
         version: Some("v1".to_owned()),
         etag: Some("\"v1\"".to_owned()),
+        last_modified: None,
         hash: Some(fingerprint(b"newer")),
     };
     let (_client_b, dav_b) = dav(vec![response(200, &[("ETag", "v1")], b"")]);
@@ -447,6 +489,7 @@ fn evaluate_pushes_when_the_remote_file_disappeared() {
     let record = FileRecord {
         version: Some("v1".to_owned()),
         etag: Some("\"v1\"".to_owned()),
+        last_modified: None,
         hash: Some(fingerprint(b"content")),
     };
     let (_client, dav) = dav(vec![response(404, &[], b"")]);
@@ -481,6 +524,7 @@ fn evaluate_cannot_detect_remote_changes_without_any_version() {
     let record = FileRecord {
         version: None,
         etag: None,
+        last_modified: None,
         hash: Some(fingerprint(b"content")),
     };
     let (_client, dav) = dav(vec![response(200, &[], b"")]);
@@ -491,4 +535,120 @@ fn evaluate_cannot_detect_remote_changes_without_any_version() {
         "没有版本可比时只能假设远端没变"
     );
     assert!(!evaluation.remote_absent);
+}
+
+/// 伺服器只在 GET／PUT 回 ETag、HEAD 只回 Last-Modified 時，不得因來源不同
+/// 而永遠判定「遠端已變更」：時間戳相同就是沒變。
+///
+/// 這是實機日誌中的迴圈：記錄存的是 ETag，HEAD 回的是時間戳，兩者永遠不等，
+/// 於是每次同步都下載同一個檔案並要求重新解鎖。
+#[test]
+fn evaluate_matches_last_modified_when_head_has_no_etag() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("credentials.vault");
+    std::fs::write(&path, b"content").unwrap();
+    let record = FileRecord {
+        version: Some("etag-from-get".to_owned()),
+        etag: Some("\"etag-from-get\"".to_owned()),
+        last_modified: Some("Mon, 12 Oct 2026 00:00:00 GMT".to_owned()),
+        hash: Some(fingerprint(b"content")),
+    };
+    let (_client, dav) = dav(vec![response(
+        200,
+        &[("Last-Modified", "Mon, 12 Oct 2026 00:00:00 GMT")],
+        b"",
+    )]);
+    let evaluation = evaluate(&dav, SyncFile::Credentials, &path, &record).unwrap();
+    assert!(!evaluation.remote_changed, "时间戳相同即远端未变更");
+    assert_eq!(evaluation.plan, Plan::Noop);
+}
+
+/// 兩邊都有 ETag 時以 ETag 為準：時間戳只有秒級精度，內容變了時間可能沒變。
+#[test]
+fn evaluate_prefers_the_etag_over_the_timestamp() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tasks.vault");
+    std::fs::write(&path, b"content").unwrap();
+    let record = FileRecord {
+        version: Some("v1".to_owned()),
+        etag: Some("\"v1\"".to_owned()),
+        last_modified: Some("Thu, 10 Dec 2026 00:00:00 GMT".to_owned()),
+        hash: Some(fingerprint(b"content")),
+    };
+    let (_client, dav) = dav(vec![response(
+        200,
+        &[
+            ("ETag", "v2"),
+            ("Last-Modified", "Thu, 10 Dec 2026 00:00:00 GMT"),
+        ],
+        b"",
+    )]);
+    let evaluation = evaluate(&dav, SyncFile::Tasks, &path, &record).unwrap();
+    assert!(evaluation.remote_changed, "ETag 不同即远端已变更");
+    assert_eq!(evaluation.plan, Plan::Pull);
+}
+
+/// 舊記錄只有單一版本欄位、沒有時間戳：保守視為變更一次，動作後即收斂。
+#[test]
+fn evaluate_treats_a_record_without_last_modified_as_changed_once() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("credentials.vault");
+    std::fs::write(&path, b"content").unwrap();
+    let record = FileRecord {
+        version: Some("legacy-etag".to_owned()),
+        etag: Some("\"legacy-etag\"".to_owned()),
+        last_modified: None,
+        hash: Some(fingerprint(b"content")),
+    };
+    let (_client, dav) = dav(vec![response(
+        200,
+        &[("Last-Modified", "Mon, 12 Oct 2026 00:00:00 GMT")],
+        b"",
+    )]);
+    let evaluation = evaluate(&dav, SyncFile::Credentials, &path, &record).unwrap();
+    assert!(
+        evaluation.remote_changed,
+        "缺少可比的時間戳時應保守視為變更"
+    );
+}
+
+/// 遠端只有 ETag、記錄尚無任何基準（例如第二台裝置剛設定好同步）時，不得
+/// 假設遠端未變更：否則本機有檔就會無條件上傳覆寫雲端已有的檔案。
+#[test]
+fn evaluate_treats_a_remote_etag_without_a_recorded_baseline_as_changed() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("credentials.vault");
+    std::fs::write(&path, b"content").unwrap();
+    let record = FileRecord::default();
+    let (_client, dav) = dav(vec![response(200, &[("ETag", "remote-1")], b"")]);
+    let evaluation = evaluate(&dav, SyncFile::Credentials, &path, &record).unwrap();
+    assert!(evaluation.local_changed, "无记录但本机有档应为已变更");
+    assert!(
+        evaluation.remote_changed,
+        "远端已有版本而记录无基准应为已变更"
+    );
+    assert_eq!(
+        evaluation.plan,
+        Plan::Conflict,
+        "基准未知时不得直接上傳覆寫"
+    );
+}
+
+/// 下載內容與本機完全相同：不覆寫、不留備份，但記錄要更新。
+#[test]
+fn pull_identical_content_does_not_overwrite() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tasks.vault");
+    let bytes = container(b"same");
+    std::fs::write(&path, &bytes).unwrap();
+    let (_client, dav) = dav(vec![response(200, &[("ETag", "v1")], &bytes)]);
+    let pulled = pull(&dav, SyncFile::Tasks, &path)
+        .expect("下载应成功")
+        .expect("应有内容");
+    assert!(!pulled.overwritten, "内容相同不应覆写");
+    assert!(
+        !crate::io::backup_path(&path).exists(),
+        "没有覆写就不需要备份"
+    );
+    assert_eq!(pulled.record.version.as_deref(), Some("v1"));
 }

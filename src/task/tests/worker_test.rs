@@ -7852,6 +7852,191 @@ fn sync_auto_only_uploads_when_enabled() {
     assert!(harness.saw(|event| matches!(event, Event::SyncDone { .. })));
 }
 
+/// 自動同步遇到衝突不得靜默：使用者以為變更已送出，實際上永遠不會上傳。
+#[test]
+fn sync_auto_reports_a_conflict_instead_of_silently_skipping() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "pw-12345"));
+    harness
+        .dispatch(Job::Unlock {
+            passphrase: "secret123".into(),
+        })
+        .expect("解锁应成功");
+    harness.set_webdav(|request| {
+        // 儲存設定前的連線測試：探測檔可寫即可。
+        if request.url.contains("ohmyXJTU-probe.tmp") {
+            return Ok(HttpResponse::new(201, request.url.clone(), b"".as_slice()));
+        }
+        match request.method {
+            Method::Head => Ok(HttpResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                headers: if request.url.contains("credentials") {
+                    vec![
+                        ("ETag".to_owned(), "c1".to_owned()),
+                        ("Last-Modified".to_owned(), "lm-c".to_owned()),
+                    ]
+                } else {
+                    vec![
+                        ("ETag".to_owned(), "t2".to_owned()),
+                        ("Last-Modified".to_owned(), "lm-t".to_owned()),
+                    ]
+                },
+                body: Vec::new(),
+            }),
+            _ => Err(AppError::config("自动同步不应写入")),
+        }
+    });
+    harness
+        .dispatch(Job::SetSyncConfig {
+            config: crate::sync::config::SyncConfig::new(
+                "https://dav.example/dav/",
+                "u@example.com",
+                "app-pass",
+            ),
+        })
+        .expect("保存同步设置应成功");
+    harness
+        .dispatch(Job::SetSyncAuto { enabled: true })
+        .expect("开启自动同步");
+
+    // 憑證：記錄與遠端一致 → Noop。
+    let cred_bytes = std::fs::read(harness.vault.path()).unwrap();
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Credentials,
+            crate::sync::config::FileRecord {
+                version: Some("c1".to_owned()),
+                etag: Some("\"c1\"".to_owned()),
+                last_modified: Some("lm-c".to_owned()),
+                hash: Some(crate::sync::engine::fingerprint(&cred_bytes)),
+            },
+        )
+        .expect("写入凭据记录");
+    // 任務：本機與遠端都比記錄新 → Conflict。
+    std::fs::write(harness.tasks_path(), b"local-tasks").unwrap();
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Tasks,
+            crate::sync::config::FileRecord {
+                version: Some("t1".to_owned()),
+                etag: Some("\"t1\"".to_owned()),
+                last_modified: Some("lm-old".to_owned()),
+                hash: Some("stale".to_owned()),
+            },
+        )
+        .expect("写入任务记录");
+
+    harness.dispatch(Job::SyncAuto).expect("自动同步应成功");
+    let events = harness.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::SyncConflict { message } if message.contains("ohmyXJTU-tasks.vault")
+        )),
+        "冲突应明确回报：{events:?}"
+    );
+}
+
+/// 下載內容與本機相同時不得重新鎖定：沒有資料變更，不該逼使用者再解鎖一次。
+#[test]
+fn sync_now_keeps_the_session_when_the_pulled_content_is_identical() {
+    let mut harness = Harness::new(|_| Ok(html("")));
+    harness.seed_vault("secret123", &Credentials::new("3120000001", "pw-12345"));
+    harness
+        .dispatch(Job::Unlock {
+            passphrase: "secret123".into(),
+        })
+        .expect("解锁应成功");
+    let local = crate::credentials::envelope::seal("secret123", "ohmyXJTU-tasks", b"same")
+        .expect("建立测试信封")
+        .0;
+    std::fs::write(harness.tasks_path(), &local).unwrap();
+    let remote = local.clone();
+    harness.set_webdav(move |request| {
+        // 儲存設定前的連線測試：探測檔可寫即可。
+        if request.url.contains("ohmyXJTU-probe.tmp") {
+            return Ok(HttpResponse::new(201, request.url.clone(), b"".as_slice()));
+        }
+        match request.method {
+            Method::Head => {
+                if request.url.contains("credentials") {
+                    Ok(HttpResponse::new(404, request.url.clone(), b"".as_slice()))
+                } else {
+                    Ok(HttpResponse {
+                        status: 200,
+                        final_url: request.url.clone(),
+                        headers: vec![
+                            ("ETag".to_owned(), "t1".to_owned()),
+                            ("Last-Modified".to_owned(), "lm-t".to_owned()),
+                        ],
+                        body: Vec::new(),
+                    })
+                }
+            }
+            Method::Get => Ok(HttpResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                headers: vec![("ETag".to_owned(), "t1".to_owned())],
+                body: remote.clone(),
+            }),
+            _ => Err(AppError::config("不应写入")),
+        }
+    });
+    harness
+        .dispatch(Job::SetSyncConfig {
+            config: crate::sync::config::SyncConfig::new(
+                "https://dav.example/dav/",
+                "u@example.com",
+                "app-pass",
+            ),
+        })
+        .expect("保存同步设置应成功");
+    let cred_bytes = std::fs::read(harness.vault.path()).unwrap();
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Credentials,
+            crate::sync::config::FileRecord {
+                hash: Some(crate::sync::engine::fingerprint(&cred_bytes)),
+                ..Default::default()
+            },
+        )
+        .expect("写入凭据记录");
+    harness
+        .worker
+        .sync
+        .set_record(
+            crate::sync::config::SyncFile::Tasks,
+            crate::sync::config::FileRecord {
+                version: Some("old".to_owned()),
+                etag: Some("\"old\"".to_owned()),
+                last_modified: Some("lm-old".to_owned()),
+                hash: Some(crate::sync::engine::fingerprint(&local)),
+            },
+        )
+        .expect("写入任务记录");
+
+    harness.dispatch(Job::SyncNow).expect("同步应成功");
+    let events = harness.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::SyncRelocked)),
+        "相同内容不应要求重新解锁：{events:?}"
+    );
+    assert!(harness.worker.session.is_some(), "会话应保留");
+    assert!(
+        !crate::io::backup_path(&harness.tasks_path()).exists(),
+        "没有覆写就不该留下备份"
+    );
+}
+
 #[test]
 fn sync_now_reports_a_conflict_when_the_upload_is_rejected() {
     let mut harness = Harness::new(|_| Ok(html("")));
@@ -8174,6 +8359,7 @@ fn sync_now_conflicts_when_the_local_file_changes_after_evaluation() {
             crate::sync::config::FileRecord {
                 version: Some("c0".to_owned()),
                 etag: Some("\"c0\"".to_owned()),
+                last_modified: None,
                 hash: Some(cred_hash),
             },
         )
@@ -8186,6 +8372,7 @@ fn sync_now_conflicts_when_the_local_file_changes_after_evaluation() {
             crate::sync::config::FileRecord {
                 version: Some("t0".to_owned()),
                 etag: Some("\"t0\"".to_owned()),
+                last_modified: None,
                 hash: None,
             },
         )

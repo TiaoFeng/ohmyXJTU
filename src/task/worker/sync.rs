@@ -76,13 +76,15 @@ impl Worker {
         evaluation: &engine::Evaluation,
     ) {
         self.sync_log(&format!(
-            "{job} {} local_changed={} remote_changed={} remote_exists={} record.version={} remote.version={} plan={:?}",
+            "{job} {} local_changed={} remote_changed={} remote_exists={} record.version={} record.modified={} remote.etag={} remote.modified={} plan={:?}",
             file.remote_name(),
             evaluation.local_changed,
             evaluation.remote_changed,
             !evaluation.remote_absent,
             version_label(record.version.as_deref()),
-            version_label(evaluation.remote_version.as_deref()),
+            version_label(record.last_modified.as_deref()),
+            version_label(evaluation.remote_etag.as_deref()),
+            version_label(evaluation.remote_last_modified.as_deref()),
             evaluation.plan,
         ));
     }
@@ -176,8 +178,11 @@ impl Worker {
         if paused {
             self.pause_tasks_for_sync()?;
         }
-        let outcome = self.apply_plans(&dav, plans);
-        self.settle_sync(outcome, paused)
+        let mut outcome = SyncOutcome::default();
+        let result = self.apply_plans(&dav, plans, &mut outcome);
+        let relocked = self.settle_sync(result, paused)?;
+        self.finish_sync(&outcome, relocked);
+        Ok(())
     }
 
     /// 暫停任務服務寫入並等待確認；失敗時補送一次恢復才回報。
@@ -209,13 +214,15 @@ impl Worker {
     }
 
     /// 依評估結果執行上傳／下載；衝突只記錄、不覆蓋。
+    ///
+    /// 結果寫進 `outcome` 而不是直接回報：回報要等 [`Self::settle_sync`] 收尾
+    /// 之後再做，否則「重新解鎖」的訊息會蓋掉衝突。
     fn apply_plans(
         &mut self,
         dav: &WebDav,
         plans: Vec<(SyncFile, PathBuf, engine::Evaluation)>,
+        outcome: &mut SyncOutcome,
     ) -> AppResult<()> {
-        let (mut uploaded, mut downloaded) = (0_u32, 0_u32);
-        let mut conflicts: Vec<&'static str> = Vec::new();
         for (file, path, evaluation) in plans {
             match evaluation.plan {
                 Plan::Noop => {}
@@ -230,12 +237,12 @@ impl Worker {
                                 version_label(new.version.as_deref()),
                             ));
                             self.sync.set_record(file, new)?;
-                            uploaded += 1;
+                            outcome.uploaded += 1;
                         }
                         // 檢查後遠端被其他裝置改動（條件未通過）：不覆蓋，改報衝突。
                         Err(AppError::WebDavConflict) => {
                             self.sync_log(&format!("now {} push conflict", file.remote_name()));
-                            conflicts.push(file.remote_name());
+                            outcome.conflicts.push(file.remote_name());
                         }
                         Err(err) => return Err(err),
                     }
@@ -251,22 +258,23 @@ impl Worker {
                             "now {} pull abandoned: local changed after evaluation",
                             file.remote_name()
                         ));
-                        conflicts.push(file.remote_name());
+                        outcome.conflicts.push(file.remote_name());
                     } else if self.pull_file(dav, file, &path)? {
-                        downloaded += 1;
+                        outcome.downloaded += 1;
                     }
                 }
                 Plan::Conflict => {
                     self.sync_log(&format!("now {} conflict", file.remote_name()));
-                    conflicts.push(file.remote_name());
+                    outcome.conflicts.push(file.remote_name());
                 }
             }
         }
         self.sync_log(&format!(
-            "now done uploaded={uploaded} downloaded={downloaded} conflicts={}",
-            conflicts.len()
+            "now done uploaded={} downloaded={} conflicts={}",
+            outcome.uploaded,
+            outcome.downloaded,
+            outcome.conflicts.len()
         ));
-        self.finish_sync(&conflicts, uploaded, downloaded);
         Ok(())
     }
 
@@ -274,19 +282,27 @@ impl Worker {
     ///
     /// 覆寫後**立刻**立旗標 `sync_pulled`（在 `set_record` 之前）：之後無論
     /// `set_record` 或下一筆下載失敗，都由 [`Self::settle_sync`] 確保重新鎖定。
+    /// 下載內容與本機相同時不算覆寫：只更新記錄，不強迫重新解鎖。
     fn pull_file(&mut self, dav: &WebDav, file: SyncFile, path: &Path) -> AppResult<bool> {
-        let Some(new) = engine::pull(dav, file, path)? else {
+        let Some(pulled) = engine::pull(dav, file, path)? else {
             self.sync_log(&format!("pull {} remote absent", file.remote_name()));
             return Ok(false);
         };
         self.sync_log(&format!(
-            "pull {} downloaded version={}",
+            "pull {} {} version={}",
             file.remote_name(),
-            version_label(new.version.as_deref()),
+            if pulled.overwritten {
+                "downloaded"
+            } else {
+                "identical"
+            },
+            version_label(pulled.record.version.as_deref()),
         ));
-        self.sync_pulled = true;
-        self.sync.set_record(file, new)?;
-        Ok(true)
+        if pulled.overwritten {
+            self.sync_pulled = true;
+        }
+        self.sync.set_record(file, pulled.record)?;
+        Ok(pulled.overwritten)
     }
 
     /// 下載型同步的收尾：覆寫過本機就重新鎖定，否則恢復任務服務寫入。
@@ -295,14 +311,16 @@ impl Worker {
     /// 步驟失敗，記憶體內容已與磁碟不一致，不重新鎖定就會被舊內容反過來覆寫。
     /// 重新鎖定會丟棄任務金鑰，無需（也不該）恢復寫入；`paused` 由下次解鎖的
     /// `TaskStore::init` 重設。
-    fn settle_sync(&mut self, outcome: AppResult<()>, paused: bool) -> AppResult<()> {
+    ///
+    /// 回傳是否重新鎖定：呼叫端據此決定要不要保留「請重新解鎖」的訊息。
+    fn settle_sync(&mut self, outcome: AppResult<()>, paused: bool) -> AppResult<bool> {
         let pulled = std::mem::take(&mut self.sync_pulled);
         if pulled {
             self.relock_after_pull();
         } else if paused {
             self.tasks.resume();
         }
-        outcome
+        outcome.map(|()| pulled)
     }
 
     /// 自動同步（背景）：僅在「本機變更、遠端未變」時上傳。
@@ -330,11 +348,15 @@ impl Worker {
         let config = self.require_sync_config()?;
         let dav = self.webdav_for(&config);
         let mut uploaded = 0_u32;
+        let mut conflicts: Vec<&'static str> = Vec::new();
         for (file, path) in self.sync_local.clone() {
             let record = self.sync.record(file).clone();
             let evaluation = engine::evaluate(&dav, file, &path, &record)?;
             self.log_evaluation("auto", file, &record, &evaluation);
             if evaluation.plan != Plan::Push {
+                if evaluation.plan == Plan::Conflict {
+                    conflicts.push(file.remote_name());
+                }
                 continue;
             }
             let precondition = evaluation.precondition(record.etag.as_deref());
@@ -348,9 +370,10 @@ impl Worker {
                     self.sync.set_record(file, new)?;
                     uploaded += 1;
                 }
-                // 自動模式絕不覆蓋遠端：檢查後遠端被改動時靜默略過。
+                // 自動模式絕不覆蓋遠端：檢查後遠端被改動時改報衝突。
                 Err(AppError::WebDavConflict) => {
                     self.sync_log(&format!("auto {} push conflict", file.remote_name()));
+                    conflicts.push(file.remote_name());
                 }
                 Err(err) => return Err(err),
             }
@@ -358,6 +381,16 @@ impl Worker {
         if uploaded > 0 {
             self.emit(Event::SyncDone {
                 summary: format!("已自动上传 {uploaded} 个文件"),
+            });
+        }
+        // 衝突不能靜默：使用者以為自動同步會把變更送出去，實際上它永遠不會
+        // 覆蓋雲端，必須由人選擇保留哪一邊。放在完成訊息之後，讓它留在畫面上。
+        if !conflicts.is_empty() {
+            self.emit(Event::SyncConflict {
+                message: format!(
+                    "自动同步未上传：以下文件在本机与云端都被修改：{}（请在坚果云同步设置中选择上传本机或下载云端）",
+                    conflicts.join("、")
+                ),
             });
         }
         Ok(())
@@ -397,7 +430,7 @@ impl Worker {
         // 強制下載一定會覆寫本機檔案：先暫停任務服務寫入。
         self.pause_tasks_for_sync()?;
         let outcome = self.run_pull(&dav);
-        self.settle_sync(outcome, true)
+        self.settle_sync(outcome, true).map(|_| ())
     }
 
     /// 逐檔以遠端覆寫本機並回報下載數。
@@ -464,28 +497,43 @@ impl Worker {
     }
 
     /// 回報同步結果或衝突。
-    fn finish_sync(&mut self, conflicts: &[&'static str], uploaded: u32, downloaded: u32) {
-        if conflicts.is_empty() {
-            self.emit(Event::SyncDone {
-                summary: format!("同步完成（上传 {uploaded}，下载 {downloaded}）"),
-            });
-        } else {
+    ///
+    /// `relocked` 為真代表剛下載完、畫面已切回解鎖：此時只有衝突值得再覆蓋
+    /// 底欄訊息，否則「請重新輸入加密口令」必須留著。
+    fn finish_sync(&mut self, outcome: &SyncOutcome, relocked: bool) {
+        if !outcome.conflicts.is_empty() {
             self.emit(Event::SyncConflict {
                 message: format!(
                     "以下文件在本机与云端都被修改，未自动覆盖：{}（请在设置中选择上传或下载）",
-                    conflicts.join("、")
+                    outcome.conflicts.join("、")
+                ),
+            });
+        } else if !relocked {
+            self.emit(Event::SyncDone {
+                summary: format!(
+                    "同步完成（上传 {}，下载 {}）",
+                    outcome.uploaded, outcome.downloaded
                 ),
             });
         }
     }
 }
 
+/// 一次智慧同步的結果。
+#[derive(Default)]
+struct SyncOutcome {
+    uploaded: u32,
+    downloaded: u32,
+    conflicts: Vec<&'static str>,
+}
+
 /// 診斷：同步記錄各欄位是否有值（只輸出有／無，不輸出值本身）。
 fn record_summary(record: &FileRecord) -> String {
     format!(
-        "version:{} etag:{} hash:{}",
+        "version:{} etag:{} modified:{} hash:{}",
         usize::from(record.version.is_some()),
         usize::from(record.etag.is_some()),
+        usize::from(record.last_modified.is_some()),
         usize::from(record.hash.is_some()),
     )
 }

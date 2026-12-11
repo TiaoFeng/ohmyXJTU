@@ -39,6 +39,7 @@ fn round_trips_config_and_records() {
             FileRecord {
                 version: Some("v1".to_owned()),
                 etag: Some("\"v1\"".to_owned()),
+                last_modified: Some("lm1".to_owned()),
                 hash: Some("h1".to_owned()),
             },
         )
@@ -54,6 +55,7 @@ fn round_trips_config_and_records() {
     let record = reloaded.record(SyncFile::Tasks);
     assert_eq!(record.version.as_deref(), Some("v1"));
     assert_eq!(record.etag.as_deref(), Some("\"v1\""));
+    assert_eq!(record.last_modified.as_deref(), Some("lm1"));
     assert_eq!(record.hash.as_deref(), Some("h1"));
     assert_eq!(reloaded.record(SyncFile::Credentials).version, None);
 }
@@ -240,6 +242,7 @@ fn changing_the_target_drops_the_records() {
     let record = |version: &str| FileRecord {
         version: Some(version.to_owned()),
         etag: Some(format!("\"{version}\"")),
+        last_modified: Some(format!("lm-{version}")),
         hash: Some(format!("h-{version}")),
     };
     store.init(PASSPHRASE).unwrap();

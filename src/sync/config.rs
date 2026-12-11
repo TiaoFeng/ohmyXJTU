@@ -54,7 +54,8 @@ pub struct SyncConfig {
     pub account: String,
     /// 應用密碼。
     pub app_password: String,
-    /// 是否啟用自動同步（解鎖後自動下載、變更後自動上傳）。
+    /// 是否啟用自動同步：解鎖後先做一次智慧同步（先下載再上傳），本機變更後
+    /// 只自動上傳（下載需要使用者當下確認，見 `task::worker::sync`）。
     #[serde(default)]
     pub auto_sync: bool,
 }
@@ -145,15 +146,26 @@ pub(crate) fn validate(config: &SyncConfig) -> AppResult<()> {
 }
 
 /// 單一遠端檔案上次同步的記錄。
+///
+/// `ETag` 與 `Last-Modified` 分開保存：伺服器不一定在每個請求都回同一種版本
+/// 資訊（實測堅果雲的 `HEAD` 不回 `ETag`、只回 `Last-Modified`，`GET` 兩者都
+/// 有）。只存一種來源再互相比較，會讓「ETag 對時間戳」永遠不相等，同步因此
+/// 反覆下載並要求重新解鎖（見 `sync::engine::remote_differs`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRecord {
-    /// 上次同步時遠端檔案的版本（`ETag`，否則 `Last-Modified`）。
+    /// 上次同步時遠端 `ETag`（正規化：去引號與弱驗證前綴）；遠端未提供時為
+    /// `None`。此欄位只作 ETag 來源的比較：舊版同步檔可能把 `Last-Modified`
+    /// 字串存在這裡，它不會被拿去與遠端時間戳比對，而是保守判為已變更一次，
+    /// 待記錄刷新為正確 `ETag` 後收斂（見 `sync::engine::remote_differs`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// 上次同步時遠端 `ETag` 的原始值（含引號），供下一次上傳作 `If-Match`
     /// 條件；遠端未提供 ETag 或僅有弱驗證標籤時為 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// 上次同步時遠端的 `Last-Modified`（`ETag` 不可用時的比對來源）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
     /// 上次同步時本機內容的指紋。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
